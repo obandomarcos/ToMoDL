@@ -65,21 +65,22 @@ If the rotation axis is not correctly aligned during acquisition, enable **Autom
    - Horizontal-axis mode → the `H` will be resized
 
    Available compression levels:
-   - **HIGH** → resize to 100  
+   - **HIGH** → resize to 128  
    - **MEDIUM** → resize to 256  
-   - **LOW** → resize to 512  
+   - **LOW** → resize to 512 (default)  
    - **NO** → no compression  
   
 
 
 6. **Reconstruction method**  
    - **FBP CPU / FBP GPU** → from the [QBI_radon] library  
-   - **TOMODL CPU / TOMODL GPU** → proposed in our [ToMoDL-paper]  
+   - **TOMODL CPU / TOMODL GPU** → proposed in our [ToMoDL-paper]. Tick **FAST mode** to use the faster U-Net version.  
+   - **TWIST CPU** → iterative reconstruction with total-variation regularization; several slices are processed in parallel.  
 
 7. **Smoothing level**  
    Select smoothing strength (only applies to **TOMODL** methods). Can be more fine tuned in the **Advanced mode**.
     - **LOW** → 2  
-    - **MEDIUM** → 4  
+    - **MEDIUM** → 4 (default)  
     - **HIGH** → 6 
 
 8. **Rotation axis**  
@@ -96,8 +97,8 @@ If the rotation axis is not correctly aligned during acquisition, enable **Autom
    - Negative values → shift left (toward lower pixel indices)
    - Positive values → shift right (toward higher pixel indices)
 
-10. **Reshape volume**  
-    Select a reconstruction size (alternative to compression levels from Basic mode).
+10. **Resize volume** and **Reconstruction size**  
+    Set the reconstruction size in pixels (alternative to compression levels from Basic mode). **Smoothing level** sets the number of ToMoDL iterations.
 
 11. **Flat-field correction**  
     Apply flat-field correction to projection data before reconstruction.
@@ -118,9 +119,9 @@ If the rotation axis is not correctly aligned during acquisition, enable **Autom
     - Enabled → reconstruct from index 0  up to the chosen slice index defined in **Slice #**.
 
 18. **Batch size**  
-    Number of slices processed simultaneously:  
+    Number of slices processed simultaneously by **FBP GPU** and **TOMODL GPU**:  
     - Higher values → faster reconstruction but greater GPU memory usage.  
-    - On CPU → limited to processing **1 slice at a time**.  
+    - The other methods choose this themselves.  
 
 19. **Invert colors**  
     Invert grayscale values in the reconstructed volume.
@@ -218,6 +219,13 @@ pip install tomopari
 
 Contributions are very welcome. Tests can be run with [tox], please ensure
 the coverage at least stays the same before you submit a pull request.
+
+To run only the tests, from the `tomopari` folder:
+
+```bash
+pip install pytest
+pytest src/tomopari/_tests
+```
 
 ## 📜 License
 

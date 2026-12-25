@@ -6,8 +6,7 @@ including:
 
 • Flat-field estimation from corner/background regions
 • Sinogram resizing for memory-efficient reconstruction
-• Fast GPU-accelerated filtered back-projection using QBI-Radon
-• Automatic rotation-axis correction by maximizing reconstruction variance
+• Automatic rotation-axis alignment from the Fourier transform of the sinogram
 • Sinogram shifting and image normalization utilities
 
 These functions support 2D and 3D sinograms in multiple axis orderings, and are
@@ -18,7 +17,6 @@ Dependencies:
     • SciPy (ndimage)
     • scikit-image (resize)
     • PyTorch
-    • QBI-Radon (for GPU FBP reconstruction)
 """
 
 from functools import reduce
@@ -26,11 +24,10 @@ from functools import reduce
 import numpy as np
 
 import cv2
+from scipy.ndimage import gaussian_filter1d
 import dask.array as da
-import tqdm
 import scipy.ndimage as ndi
 import torch
-from .projector import CachedRadon
 
 
 def flat_field_estimate(img, ratio_corners=0.03):
@@ -141,234 +138,92 @@ def resize_sino(
     return np.ascontiguousarray(resized, dtype=np.float32)
 
 
-def _fbp_projector(theta, rotation_factor, clip_to_circle, device):
-    return CachedRadon(
-        thetas=np.linspace(0, rotation_factor * np.pi, theta, endpoint=False),
-        circle=clip_to_circle,
-        filter_name="ramp",
-        device=device,
-    )
-
-
-def fast_reconstruct_FBP(
-    sinogram: np.ndarray,
-    resize_val=None,
-    batch_process=32,
-    device="cpu",
-    rotation_factor=2,
-    order_mode=0,
-    clip_to_circle=False,
-    projector=None,
-):
-    """Perform fast filtered back-projection (FBP) reconstruction.
-
-    Uses the QBI-Radon GPU/PyTorch implementation of the inverse Radon transform
-    to reconstruct each slice in batches for memory efficiency.
-
-    Args:
-        sinogram (ndarray): Input 3D sinogram volume.
-        resize_val (int or None): Optional detector-size resizing before FBP.
-        batch_process (int): Number of slices reconstructed per batch.
-        device (str): 'cpu' or GPU device string (e.g. 'cuda:0').
-        rotation_factor (float): Scaling factor determining projection angle
-            coverage. Example: rotation_factor = 2 → angles span 0–2π.
-        order_mode (int): 0 → (theta, detector, z), 1 → (detector, theta, z).
-        clip_to_circle (bool): If True, reconstruction assumes circular support.
-        projector (CachedRadon or None): Projector to reuse between calls with
-            the same angles, circle and device. Built here when None.
-
-    Returns:
-        ndarray: Reconstructed 3D volume with shape (z, x, y).
-
-    Notes:
-        Internally performs:
-            • Optional resizing
-            • Dimension reordering if required
-            • Batch GPU FBP using Radon.filter_backprojection()
-    """
-    if order_mode == 0:
-        theta, Q, Z = sinogram.shape
-    elif order_mode == 1:
-        Q, theta, Z = sinogram.shape
-    iradon_functor = projector or _fbp_projector(theta, rotation_factor, clip_to_circle, device)
-
-    opt_volume = []
-    if resize_val is not None:
-        sinogram = resize_sino(sinogram, order_mode=order_mode, resize_val=resize_val, clip_to_circle=clip_to_circle)
-
-    if order_mode == 0:
-        sinogram = sinogram.transpose(1, 0, 2)
-
-    slice_reconstruction = range(Z)
-    batch_start = slice_reconstruction[0]
-    batch_end = batch_start + batch_process
-    while batch_start <= slice_reconstruction[-1]:
-        # print("Reconstructing slices {} to {}".format(batch_start, batch_end), end="\r")
-        zidx = slice(batch_start, batch_end)
-        sino_batch = sinogram[:, :, zidx]
-        sino_batch = sino_batch.transpose(2, 0, 1)
-
-        sino_batch = torch.from_numpy(sino_batch[:, None, :, :]).to(device)
-        reconstruction = iradon_functor.filter_backprojection(sino_batch)
-        # reconstruction = normalize_images(reconstruction)
-        reconstruction = reconstruction.permute(1, 2, 3, 0)[0].cpu()
-        reconstruction = np.asarray(reconstruction.numpy())
-        opt_volume.append(reconstruction)
-        batch_start = batch_end
-        batch_end += batch_process
-    opt_volume = np.concatenate(opt_volume, axis=-1)
-    opt_volume = np.rollaxis(opt_volume, -1)
-    return opt_volume
-
-
 def find_center_shift(
     sinogram: np.ndarray,
     resize_shape=None,
     bar_thread=None,
-    rotation_factor=2,
-    type_sino="3D",
+    half_rotation=False,
     order_mode=0,
-    clip_to_circle=False,
     device="cpu",
 ):
-    """Estimate and correct rotation-axis misalignment in a sinogram.
+    """Find the detector shift that puts the rotation axis in the middle.
 
-    The method scans candidate detector-axis shifts, reconstructs slices using
-    FBP, and selects the shift that maximizes variance in the reconstruction,
-    following the approach of:
+    Half a turn completed with its own mirror image gives a full turn. For a
+    centred axis, the Fourier transform of that full turn is empty where the
+    angular frequency exceeds (object radius) x (detector frequency). The shift
+    that leaves the least energy there is returned, following:
 
-        Walls et al., "Correction of artefacts in optical projection tomography,"
-        Physics in Medicine & Biology (2005).
+        Vo et al., "Reliable method for calculating the center of rotation in
+        parallel-beam tomography," Optics Express (2014).
 
     Args:
-        sinogram (ndarray): 2D or 3D sinogram.
+        sinogram (ndarray): 3D sinogram, (theta, detector, z) if order_mode is 0
+            and (detector, theta, z) if it is 1.
+        resize_shape (int or None): Detector size the sinogram is resized to
+            before the shift is applied; None if it is not resized.
         bar_thread: Optional progress-bar object with `.start()`, `.run()`.
-        rotation_factor (float): Projection angle scaling for FBP.
-        type_sino (str): "3D" or "2D" sinogram mode.
+        half_rotation (bool): True if the projections cover 180 degrees, False
+            if they cover 360 degrees. Of a full turn, the first half is used.
         order_mode (int): Sinogram dimension ordering.
-        clip_to_circle (bool): Whether reconstruction assumes circular support.
-        device (str): FBP computation device ('cpu' or 'cuda').
+        device: Torch device.
 
     Returns:
-        ndarray: Sinogram corrected for rotation-axis shift.
-
-    Notes:
-        • The search reduces automatically in step size for coarse-to-fine
-          refinement.
-        • Variance of reconstructed images is used as the objective metric.
-        • Supports GPU-based reconstruction through fast_reconstruct_FBP().
+        tuple: the sinogram, unchanged, and the shift in pixels of the (resized)
+        detector. Positive values shift toward larger indices.
     """
+    theta_axis, q_axis = (0, 1) if order_mode == 0 else (1, 0)
+    theta, Q, Z = sinogram.shape[theta_axis], sinogram.shape[q_axis], sinogram.shape[2]
+    half = theta if half_rotation else (theta + 1) // 2
 
-    if order_mode == 0:
-        theta, Q, Z = sinogram.shape
-    elif order_mode == 1:
-        Q, theta, Z = sinogram.shape
+    # up to 32 rows from the middle of the stack, of which the 6 with most structure
+    rows = np.unique(np.linspace(0.1 * (Z - 1), 0.9 * (Z - 1), 32).round().astype(int))
+    sample = np.asarray(sinogram[:, :, rows], dtype=np.float32)
+    sample = np.moveaxis(sample, (theta_axis, q_axis), (0, 1))[:half]
+    width = min(Q, 512)
+    if width < Q:
+        flat = np.moveaxis(sample, 1, 0).reshape(Q, -1)
+        flat = cv2.resize(flat, (flat.shape[1], width), interpolation=cv2.INTER_AREA)
+        sample = np.moveaxis(flat.reshape(width, half, -1), 0, 1)
+    # remove the smooth background (illumination), which does not rotate with the object
+    sample = sample - gaussian_filter1d(sample, width / 40, axis=1, mode="nearest")
+    structure = sample.std(axis=(0, 1)) / (np.abs(np.diff(sample, axis=1)).mean(axis=(0, 1)) + 1e-12)
+    sample = sample[:, :, np.argsort(structure)[::-1][:6]]
 
-    if Q > 300:
-        new_sinogram = resize_sino(sinogram, order_mode=order_mode, resize_val=128, clip_to_circle=clip_to_circle)
-    else:
-        new_sinogram = sinogram
+    max_shift = int(0.2 * width)
+    padded = width + 2 * max_shift
+    rows_first = torch.from_numpy(np.ascontiguousarray(sample.transpose(2, 0, 1))).to(device)
+    spectrum = torch.fft.rfft(torch.nn.functional.pad(rows_first, (max_shift, max_shift)))
+    frequency = torch.fft.rfftfreq(padded, device=device)
+    angular = torch.fft.fftfreq(2 * half, 1 / (2 * half), device=device)[:, None]
+    detector = 2 * np.pi * torch.fft.fftfreq(padded, device=device)[None, :]
+    impossible = angular.abs() > (width / 2) * detector.abs() + 2
 
-    if order_mode == 0:
-        theta, Q, Z = new_sinogram.shape
-        factor_shift = sinogram.shape[1] / Q
-    elif order_mode == 1:
-        Q, theta, Z = new_sinogram.shape
-        factor_shift = sinogram.shape[0] / Q
+    def energy(shift):
+        moved = torch.fft.irfft(spectrum * torch.exp(-2j * np.pi * float(shift) * frequency), n=padded)
+        magnitude = torch.fft.fft2(torch.cat([moved, moved.flip(-1)], dim=1)).abs()
+        return float(magnitude[:, impossible].mean() / magnitude.mean())
 
-    # get the 70% of the sinogram from the center
-    # new_sinogram = new_sinogram[:, :, int(Z * 0.2):int(Z * 0.7)]
-    # print("new_sinogram shape: ", new_sinogram.shape)
-    # max_shift is the number of pixels to shift, take 10 pecent of the sinogram size
-    max_shift = min(int(Q * 0.05), 200)
-    shift_step = 1
-    center_shift = 0
-    # take only xx percent slices from sinogram from the center
-
-    print(
-        "max_shift: ",
-        max_shift,
-        "shift_step: ",
-        shift_step,
-    )
-    # reduce the number of theta to 100 to reduce the memory usage
-    if theta > 100:
-        factor_theta = theta // 100
-        if order_mode == 0:
-            new_sinogram = new_sinogram[::factor_theta, :, :]
-        elif order_mode == 1:
-            new_sinogram = new_sinogram[:, ::factor_theta, :]
-
-    # calculate batch_process base on theta x Q size for optimizing GPU resource
-    # should be the power of 2 nearest to the result of 1073741 / (theta * Q) with int
-
+    coarse = np.arange(-max_shift, max_shift + 1, 2 if width > 256 else 1)
     if bar_thread is not None:
         bar_thread.start()
-        bar_thread.max = 2 * max_shift
+        bar_thread.max = len(coarse)
         bar_thread.value = 0
         bar_thread.run()
-    center_shift = 0
-    # one projector for every candidate shift, so its grids are built once
-    n_angles = new_sinogram.shape[0] if order_mode == 0 else new_sinogram.shape[1]
-    projector = _fbp_projector(n_angles, rotation_factor, False, device)
-    while shift_step >= 0.5:
-        shifts = np.arange(-max_shift, max_shift, shift_step) + center_shift
-        image_std = []
-        for shift in tqdm.tqdm(shifts):
-            if order_mode == 0 and type_sino == "3D":
-                # shift_tuple = (0, shift, 0)
-                sino_shift = shift_volume_one_axis_cv2(
-                    new_sinogram,
-                    shift_value=shift,
-                    axis=1,
-                )
-            elif order_mode == 1 or type_sino == "2D":
-                # shift_tuple = (shift, 0, 0)
-                sino_shift = shift_volume_one_axis_cv2(
-                    new_sinogram,
-                    shift_value=shift,
-                    axis=0,
-                )
-
-            # sino_shift = ndi.shift(new_sinogram, shift_tuple, mode="nearest")
-
-            # Get image reconstruction
-            shift_iradon = fast_reconstruct_FBP(
-                sino_shift,
-                device=device,
-                rotation_factor=rotation_factor,
-                order_mode=order_mode,
-                clip_to_circle=False,
-                batch_process=32,
-                projector=projector,
-            )
-            # Calculate varianceshift
-            image_std.append(np.std(shift_iradon))
-            # create a progress bar thread to update the progress bar from -max_shift to max_shift with shift_step
-            if bar_thread is not None:
-                bar_thread.value = shift + shift_step + max_shift - center_shift
-                bar_thread.run()
-        # Update shifts
-        print("image_std: ", image_std)
-        center_shift = shifts[np.argmax(image_std)]
-        max_shift /= 4
-        shift_step /= 2
-
+    energies = []
+    for i, shift in enumerate(coarse):
+        energies.append(energy(shift))
         if bar_thread is not None:
-            bar_thread.value = 0
-            bar_thread.max = 2 * max_shift
+            bar_thread.value = i + 1
             bar_thread.run()
-    if resize_shape is not None:
-        factor_shift = resize_shape / Q
-    # center_shift = center_shift + 1 if center_shift < 0 else center_shift - 1
-    print("center_shift: ", center_shift, "max_shift: ", max_shift, "shift_step: ", shift_step)
-    
-    final_shift = center_shift * factor_shift
-    print("final shift: ", final_shift)
+    best = coarse[int(np.argmin(energies))]
+    fine = np.arange(best - 2, best + 2.01, 0.25)
+    best = fine[int(np.argmin([energy(shift) for shift in fine]))]
 
     if bar_thread is not None:
         bar_thread.value = 0
         bar_thread.run()
+    final_shift = float(best) * (resize_shape or Q) / width
+    print("final shift: ", final_shift)
     return sinogram, final_shift
 
 

@@ -209,7 +209,7 @@ class ReconstructionWidget(QTabWidget):
         """Basic mode: input layer, a few settings and the reconstruction."""
         scroll, layout = make_scroll_page()
         self.addTab(scroll, "Basic Mode")
-        make_header("ToMoPari", "Fast reconstruction of optical and X-ray tomography", layout)
+        make_header("Tomopari", "Fast reconstruction of optical and X-ray tomography", layout)
 
         self.choose_layer_widget_basic, self.input_status_basic = self._build_input_card(
             layout, self.select_layer_basic
@@ -221,7 +221,7 @@ class ReconstructionWidget(QTabWidget):
         """Advanced mode: alignment, flat field, sizes, slices and output."""
         scroll, layout = make_scroll_page()
         self.addTab(scroll, "Advanced Mode")
-        make_header("ToMoPari", "Full control of the reconstruction", layout)
+        make_header("Tomopari", "Full control of the reconstruction", layout)
 
         self.choose_layer_widget_advanced, self.input_status_advanced = self._build_input_card(
             layout, self.select_layer_advanced
@@ -639,13 +639,9 @@ class ReconstructionWidget(QTabWidget):
                     sinos,
                     resize_shape=size_compression,
                     bar_thread=self.bar_thread_basic,
-                    type_sino=self.input_type,
+                    half_rotation=self.is_half_rotation_basic.val,
                     order_mode=self.orderbox_basic.val,
-                    clip_to_circle=True,
                     device=device,
-                    # 0-360 degrees, as a full turn. With half rotation the search has no
-                    # reliable maximum, with either angle range.
-                    rotation_factor=2,
                 )
                 self._found_shift = shift_value
 
@@ -863,17 +859,19 @@ class ReconstructionWidget(QTabWidget):
             )
 
             if self.registerbox_advanced.val:
+                detector_size = None
+                if self.reshapebox_advanced.val:
+                    # the detector size resize_batch will produce
+                    detector_size = self.resizebox_advanced.val
+                    if not self.clipcirclebox_advanced.val:
+                        detector_size = int(np.ceil(detector_size * np.sqrt(2.0)))
                 sinos, shift_value = find_center_shift(
                     sinos,
-                    resize_shape=self.resizebox_advanced.val if self.reshapebox_advanced.val else None,
+                    resize_shape=detector_size,
                     bar_thread=self.bar_thread_advanced,
-                    type_sino=self.input_type,
+                    half_rotation=self.is_half_rotation_advanced.val,
                     order_mode=self.orderbox_advanced.val,
-                    clip_to_circle=True,
                     device=device,
-                    # 0-360 degrees, as a full turn. With half rotation the search has no
-                    # reliable maximum, with either angle range.
-                    rotation_factor=2,
                 )
                 self._found_shift = shift_value
 

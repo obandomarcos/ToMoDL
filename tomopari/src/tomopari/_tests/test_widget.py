@@ -98,24 +98,51 @@ def test_dropdowns_start_at_the_requested_values(widget):
     assert widget.orderbox_advanced.text == "Vertical"
 
 
-def test_automatic_alignment_finds_the_axis_of_a_full_turn(widget, qapp):
-    """Projections moved by +4 px on the detector need a correction of -4 px."""
-    y, x = np.mgrid[:128, :128]
-    image = np.zeros((128, 128), np.float32)
-    # off-centre disks: a symmetric object is found even with wrong angles
+def disks(size=128):
+    """Off-centre disks: a symmetric object is aligned even with wrong angles."""
+    y, x = np.mgrid[:size, :size]
+    image = np.zeros((size, size), np.float32)
     for row, column, radius, value in ((35, 70, 10, 1.0), (70, 35, 16, 0.5), (90, 80, 6, 2.0)):
         image[(y - row) ** 2 + (x - column) ** 2 <= radius**2] = value
-    angles = np.linspace(0, 360, 60, endpoint=False)
-    projections = radon(image, angles, circle=True).astype(np.float32)[..., None]  # (Q, theta, 1)
-    moved = shift_volume_one_axis_cv2(projections, 4, axis=0)
-    layer = widget.viewer.add_image(np.repeat(moved[..., 0].T[:, None, :], 2, axis=1), name="input")
+    return image
+
+
+def moved_stack(turn, shift):
+    """(theta, Z, Q) projections of the disks, moved by ``shift`` detector pixels."""
+    angles = np.linspace(0, turn, turn // 6, endpoint=False)
+    projections = radon(disks(), angles, circle=True).astype(np.float32)[..., None]  # (Q, theta, 1)
+    moved = shift_volume_one_axis_cv2(projections, shift, axis=0)
+    return np.repeat(moved[..., 0].T[:, None, :], 2, axis=1)
+
+
+@pytest.mark.parametrize("turn, shift", [(360, 4), (180, 4), (360, -17), (180, -17)])
+def test_automatic_alignment_finds_the_axis(widget, qapp, turn, shift):
+    """Projections moved by ``shift`` on the detector need a correction of ``-shift``."""
+    layer = widget.viewer.add_image(moved_stack(turn, shift), name="input")
     widget.choose_layer_widget_basic.reset_choices()
     widget.choose_layer_widget_basic.image.value = layer
     widget.select_layer_basic()
     widget.compression_basic.combo.setCurrentText("HIGH")  # 128 px, no resize
     widget.reconbox_basic.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
+    widget.is_half_rotation_basic.sbox.setChecked(turn == 180)
     widget.registerbox_basic.sbox.setChecked(True)
 
     reconstruct(widget, qapp)
 
-    assert widget.alignbox_advanced.val == pytest.approx(-4, abs=0.5)
+    assert widget.alignbox_advanced.val == pytest.approx(-shift, abs=0.5)
+
+
+def test_automatic_shift_is_in_pixels_of_the_resized_detector(widget, qapp):
+    """Without "Clip to circle" the detector is resized to sqrt(2) times the size."""
+    layer = widget.viewer.add_image(moved_stack(360, 8), name="input")
+    widget.choose_layer_widget_advanced.reset_choices()
+    widget.choose_layer_widget_advanced.image.value = layer
+    widget.select_layer_advanced()
+    widget.reconbox_advanced.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
+    widget.resizebox_advanced.val = 64
+    widget.clipcirclebox_advanced.sbox.setChecked(False)
+    widget.registerbox_advanced.sbox.setChecked(True)
+
+    reconstruct(widget, qapp, "advanced")
+
+    assert widget.alignbox_advanced.val == pytest.approx(-8 * np.ceil(64 * np.sqrt(2)) / 128, abs=0.5)

@@ -56,7 +56,7 @@ In the dropdown menu, click **Select image layer** and choose the loaded volume.
 - Leave it unchecked if data were acquired from 0° to 360°.
 
 4. **Automatic axis alignment**  
-If the rotation axis is not correctly aligned during acquisition, enable **Automatic axis alignment**. This aligns the sinogram to the detector center using the [Wall-method].
+If the rotation axis is not correctly aligned during acquisition, enable **Automatic axis alignment**. This aligns the sinogram to the detector center using the [Vo-method], for 0–360° and 0–180° acquisitions (set **Half rotation** accordingly). The search covers ±20% of the detector width.
 
 5. **Compression**  
    Compression affects the detector dimension differently depending on the acquisition mode:
@@ -248,7 +248,7 @@ If you encounter any problems, please [file an issue] along with a detailed desc
 [cookiecutter-napari-plugin]: https://github.com/napari/cookiecutter-napari-plugin
 
 [QBI_radon]: https://github.com/QBioImaging/QBI_radon
-[Wall-method]: https://doi.org/10.1088/0031-9155/50/19/015
+[Vo-method]: https://doi.org/10.1364/OE.22.019078
 [ToMoDL-paper]: https://doi.org/10.1038/s41598-023-47650-3
 [napari]: https://github.com/napari/napari
 [tox]: https://tox.readthedocs.io/en/latest/

@@ -30,7 +30,7 @@ import dask.array as da
 import tqdm
 import scipy.ndimage as ndi
 import torch
-from QBI_radon import Radon
+from .projector import CachedRadon
 
 
 def flat_field_estimate(img, ratio_corners=0.03):
@@ -141,6 +141,15 @@ def resize_sino(
     return np.ascontiguousarray(resized, dtype=np.float32)
 
 
+def _fbp_projector(theta, rotation_factor, clip_to_circle, device):
+    return CachedRadon(
+        thetas=np.linspace(0, rotation_factor * np.pi, theta, endpoint=False),
+        circle=clip_to_circle,
+        filter_name="ramp",
+        device=device,
+    )
+
+
 def fast_reconstruct_FBP(
     sinogram: np.ndarray,
     resize_val=None,
@@ -149,6 +158,7 @@ def fast_reconstruct_FBP(
     rotation_factor=2,
     order_mode=0,
     clip_to_circle=False,
+    projector=None,
 ):
     """Perform fast filtered back-projection (FBP) reconstruction.
 
@@ -164,6 +174,8 @@ def fast_reconstruct_FBP(
             coverage. Example: rotation_factor = 2 → angles span 0–2π.
         order_mode (int): 0 → (theta, detector, z), 1 → (detector, theta, z).
         clip_to_circle (bool): If True, reconstruction assumes circular support.
+        projector (CachedRadon or None): Projector to reuse between calls with
+            the same angles, circle and device. Built here when None.
 
     Returns:
         ndarray: Reconstructed 3D volume with shape (z, x, y).
@@ -178,12 +190,7 @@ def fast_reconstruct_FBP(
         theta, Q, Z = sinogram.shape
     elif order_mode == 1:
         Q, theta, Z = sinogram.shape
-    iradon_functor = Radon(
-        thetas=np.linspace(0, rotation_factor * np.pi, theta, endpoint=False),
-        circle=clip_to_circle,
-        filter_name="ramp",
-        device=device,
-    )
+    iradon_functor = projector or _fbp_projector(theta, rotation_factor, clip_to_circle, device)
 
     opt_volume = []
     if resize_val is not None:
@@ -301,6 +308,9 @@ def find_center_shift(
         bar_thread.value = 0
         bar_thread.run()
     center_shift = 0
+    # one projector for every candidate shift, so its grids are built once
+    n_angles = new_sinogram.shape[0] if order_mode == 0 else new_sinogram.shape[1]
+    projector = _fbp_projector(n_angles, rotation_factor, False, device)
     while shift_step >= 0.5:
         shifts = np.arange(-max_shift, max_shift, shift_step) + center_shift
         image_std = []
@@ -330,6 +340,7 @@ def find_center_shift(
                 order_mode=order_mode,
                 clip_to_circle=False,
                 batch_process=32,
+                projector=projector,
             )
             # Calculate varianceshift
             image_std.append(np.std(shift_iradon))

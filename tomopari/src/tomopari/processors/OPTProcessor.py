@@ -49,6 +49,7 @@ from enum import Enum
 try:
     from QBI_radon import Radon as radon_thrad
     from QBI_radon import ramp_filter_torch
+    from .projector import CachedRadon
 
     use_torch_radon = True
     use_tomopy = False
@@ -68,6 +69,23 @@ except:
 device = torch.device("cuda" if use_torch_radon == True else "cpu")
 
 
+def median_filter_disk(image, radius=5, rows=256):
+    """Median filter of a 2D tensor on its own device.
+
+    Gives the same values as ``skimage.filters.median(image, disk(radius))``:
+    same footprint and same "nearest" border. Rows are processed in blocks to
+    limit the memory used.
+    """
+    size = 2 * radius + 1
+    footprint = torch.from_numpy(disk(radius)).to(image.device).flatten().nonzero().squeeze(1)
+    padded = F.pad(image[None, None], (radius,) * 4, mode="replicate")[0, 0]
+    output = torch.empty_like(image)
+    for start in range(0, image.shape[0], rows):
+        windows = padded[start : start + rows + 2 * radius].unfold(0, size, 1).unfold(1, size, 1)
+        output[start : start + rows] = windows.flatten(2).index_select(2, footprint).median(dim=2).values
+    return output
+
+
 def mean_std_median_filter(images):
     """Compute mean and standard deviation after median filtering.
 
@@ -76,7 +94,8 @@ def mean_std_median_filter(images):
     in learned reconstruction.
 
     Args:
-        images (ndarray): Array of images with shape (N, 1, H, W) or (N, 1, H).
+        images (torch.Tensor): Images with shape (N, 1, H, W). The filter runs
+            on the GPU when the tensor is there.
 
     Returns:
         tuple(ndarray, ndarray):
@@ -86,8 +105,10 @@ def mean_std_median_filter(images):
     mean_images = np.zeros((images.shape[0], 1))
     std_images = np.zeros((images.shape[0], 1))
     for i, image in enumerate(images):
-        image_median = median(image[0], disk(5))
-        # image_median = image[0]
+        if image.is_cuda:
+            image_median = median_filter_disk(image[0]).cpu().numpy()
+        else:
+            image_median = median(image[0].numpy(), disk(5))
         mean_images[i, 0] = image_median.mean()
         std_images[i, 0] = image_median.std()
     return mean_images, std_images
@@ -255,7 +276,7 @@ class Aclass:
         self.angles = np.linspace(0, 2 * np.pi, self.number_projections, endpoint=True)
         self.iter_conjugate = kw_dictionary["iter_conjugate"]
         if self.use_torch_radon == True:
-            self.radon = radon_thrad(thetas=self.angles, circle=True, device=self.device, filter_name=None)
+            self.radon = CachedRadon(thetas=self.angles, circle=True, device=self.device, filter_name=None)
 
     def forward(self, img):
         """
@@ -729,6 +750,102 @@ class OPTProcessor:
     #         copy=False,
     #     )
 
+    def _checkpoint_name(self, denoiser_method, detector_size, on_cpu):
+        """Weights file matching the denoiser and the detector size."""
+        if denoiser_method == "U-Net":
+            if detector_size <= 128:
+                return "tomodl128_Unet_sd.ckpt"
+            if detector_size <= 256:
+                return "tomodl256_Unet_sd.ckpt"
+            return "tomodl512_Unet_sd.ckpt"
+        # The CPU and GPU limits of the ResNet weights differ at exactly 256.
+        small = detector_size < 256 if on_cpu else detector_size <= 256
+        return "tomodl100_state_dict.ckpt" if small else "tomodl500_sd.ckpt"
+
+    def _deep_iradon(self, sinogram, denoiser_method, dev):
+        """Build the ToMoDL network and return its reconstruction function.
+
+        Args:
+            sinogram (ndarray): Batch with shape (Q, theta, Z).
+            denoiser_method (str): "resnet" (ToMoDL) or "U-Net" (FAST mode).
+            dev (torch.device): Device that runs the reconstruction.
+
+        Returns:
+            callable: maps a (Q, theta, Z) sinogram to a (Q, Q, Z) volume.
+        """
+        on_cpu = dev.type == "cpu"
+        resnet_options_dict = {
+            "number_layers": 8,
+            "kernel_size": 3,
+            "features": 64,
+            "in_channels": 1,
+            "out_channels": 1,
+            "stride": 1,
+            "use_batch_norm": True,
+            "init_method": "xavier",
+            "device": dev,
+        }
+        self.tomodl_dictionary = {
+            "use_torch_radon": True,
+            "metric": "psnr",
+            "K_iterations": self.iterations,
+            "number_projections": sinogram.shape[1],
+            "acceleration_factor": 20,
+            "lambda": 0.5,
+            "is_half_rotation": self.is_half_rotation,
+            "use_shared_weights": True,
+            "denoiser_method": denoiser_method,
+            "resnet_options": resnet_options_dict,
+            "in_channels": 1,
+            "out_channels": 1,
+            "device": dev,
+            "iter_conjugate": 5,
+        }
+
+        model = ToMoDL(self.tomodl_dictionary)
+        self.iradon_functor = model
+
+        __location__ = os.path.realpath(os.path.join(os.getcwd(), os.path.dirname(__file__)))
+        artifact_path = os.path.join(__location__, self._checkpoint_name(denoiser_method, sinogram.shape[0], on_cpu))
+        model.load_state_dict(torch.load(artifact_path, map_location=dev, weights_only=True), strict=True)
+        model.to(dev).eval()
+
+        # Only the GPU ToMoDL path rescales lambda for large detectors.
+        if denoiser_method == "resnet" and not on_cpu and sinogram.shape[0] > 256:
+            original_lam = model.lam.item()
+            model.lam = torch.nn.Parameter(
+                torch.tensor([original_lam * (sinogram.shape[0] / 512)], requires_grad=False, device=dev)
+            )
+
+        radon24 = radon_thrad(
+            self.angles_torch, circle=self.clip_to_circle, ratio_circle=1, filter_name=None, device=dev
+        )
+
+        # the model receives a reconstructed image (B, 1, Q, Q)
+        # the input is a sinogram (B, 1, Q, theta)
+        def _iradon(sino):
+            with torch.inference_mode():
+                sino = sino.transpose(2, 0, 1)
+                sino = torch.from_numpy(sino[:, None, :, :]).to(dev)
+                sino = ramp_filter_torch(sino, device=dev)
+                reconstruction = radon24.filter_backprojection(sino)
+                # mean and std of each median-filtered image, to undo the z-score later
+                mean_reconstruction, std_reconstruction = mean_std_median_filter(reconstruction)
+                mean_reconstruction = torch.from_numpy(mean_reconstruction)
+                std_reconstruction = torch.from_numpy(std_reconstruction)
+
+                reconstruction = normalize_images_zscore(reconstruction)
+                output = model(reconstruction)["dc" + str(self.tomodl_dictionary["K_iterations"])].cpu()
+                model.AtA.radon.clear_cache()
+                output = normalize_images_zscore(output)
+                output = output * std_reconstruction.unsqueeze(1).unsqueeze(1) + mean_reconstruction.unsqueeze(
+                    1
+                ).unsqueeze(1)
+                # (B, 1, Q, Q) -> (Q, Q, B)
+                return np.asarray(output.numpy()).transpose(1, 2, 3, 0)[0]
+
+        return _iradon
+
     def reconstruct(self, sinogram: np.ndarray):
         """Reconstruct a sinogram using the selected method.
 
@@ -802,200 +919,9 @@ class OPTProcessor:
                 filter_name=None if self.use_filter == False else self.filter_FBP,
             )[..., None]
 
-        elif self.rec_process == Rec_Modes.TOMODL_GPU.value:
-
-            resnet_options_dict = {
-                "number_layers": 8,
-                "kernel_size": 3,
-                "features": 64,
-                "in_channels": 1,
-                "out_channels": 1,
-                "stride": 1,
-                "use_batch_norm": True,
-                "init_method": "xavier",
-                "device": device,
-            }
-            self.tomodl_dictionary = {
-                "use_torch_radon": True,
-                "metric": "psnr",
-                "K_iterations": self.iterations,
-                "number_projections": sinogram.shape[1],
-                "acceleration_factor": 20,
-                "lambda": 0.5,
-                "is_half_rotation": self.is_half_rotation,
-                "use_shared_weights": True,
-                "denoiser_method": "resnet",
-                "resnet_options": resnet_options_dict,
-                "in_channels": 1,
-                "out_channels": 1,
-                "device": device,
-                "iter_conjugate": 5,
-            }
-
-            self.iradon_functor = ToMoDL(self.tomodl_dictionary)
-
-            __location__ = os.path.realpath(os.path.join(os.getcwd(), os.path.dirname(__file__)))
-            if sinogram.shape[0] <= 256:
-                artifact_path = os.path.join(__location__, "tomodl100_state_dict.ckpt")
-            else:
-                # artifact_path = os.path.join(__location__, "tomodl100_state_dict.ckpt")
-                artifact_path = os.path.join(__location__, "tomodl500_sd.ckpt")
-
-            tomodl_checkpoint = torch.load(artifact_path, map_location=device, weights_only=True)
-            # tomodl_checkpoint["state_dict"] = {
-            #     k.replace("model.", ""): v for k, v in tomodl_checkpoint["state_dict"].items()
-            # }
-            self.iradon_functor.load_state_dict(tomodl_checkpoint, strict=True)
-            self.iradon_functor.to(device)
-            self.iradon_functor.eval()
-            # print(sinogram.shape)
-            if sinogram.shape[0] > 256:
-                original_lam = self.iradon_functor.lam.item()
-                self.iradon_functor.lam = torch.nn.Parameter(
-                    torch.tensor([original_lam * (sinogram.shape[0] / 512)], requires_grad=False, device=device)
-                )
-                print("lambda is: ", self.iradon_functor.lam)
-
-            radon24 = radon_thrad(
-                self.angles_torch, circle=self.clip_to_circle, ratio_circle=1, filter_name=None, device=device
-            )
-
-            # the self.iradon_functor receive a reconstructed image (B, 1, Q, Q)
-            # the input is a sinogram (B, 1, Q, theta)
-            def _iradon(sino):
-                with torch.inference_mode():
-                    sino = sino.transpose(2, 0, 1)
-                    sino = torch.from_numpy(sino[:, None, :, :]).to(device)
-                    sino = ramp_filter_torch(sino, device=device)
-                    reconstruction = radon24.filter_backprojection(sino)
-                    # save mean and std of reconstruction for each image in the batch
-                    # make reconstruction to cpu to apply median filter
-                    reconstruction_new = reconstruction.clone().cpu().numpy()
-                    mean_reconstruction, std_reconstruction = mean_std_median_filter(reconstruction_new)
-
-                    mean_reconstruction = torch.from_numpy(mean_reconstruction)
-                    std_reconstruction = torch.from_numpy(std_reconstruction)
-                    # median filter the reconstruction
-                    reconstruction = normalize_images_zscore(reconstruction)
-                    # median filter the reconstruction
-                    output = self.iradon_functor(reconstruction)[
-                        "dc" + str(self.tomodl_dictionary["K_iterations"])
-                    ].cpu()
-                    output = normalize_images_zscore(output)
-                    # # undo the normalization with mean and std of reconstruction
-                    output = output * std_reconstruction.unsqueeze(1).unsqueeze(1) + mean_reconstruction.unsqueeze(
-                        1
-                    ).unsqueeze(1)
-                    # output shape (B, 1, Q, Q)
-                    output = np.asarray(output.numpy())
-                    # if self.clip_to_circle:
-                    #     det_count = sino.shape[2]
-                    #     # create grid
-                    #     grid_y, grid_x = np.meshgrid(
-                    #         np.linspace(-1, 1, det_count), np.linspace(-1, 1, det_count), indexing="ij"
-                    #     )
-                    #     # create circle mask
-                    #     reconstruction_circle = (grid_x**2 + grid_y**2) <= self.ratio_circle**2
-                    #     # expand to batch dimension (like repeat in torch)
-                    #     reconstructed_circle = np.repeat(
-                    #         reconstruction_circle[None, None, :, :], output.shape[0], axis=0  # shape (1,1,H,W)
-                    #     )
-                    #     real_output = np.zeros((output.shape[0], output.shape[1], det_count, det_count))
-                    #     start_idx = (det_count - output.shape[2]) // 2
-                    #     end_idx = start_idx + output.shape[2]
-                    #     real_output[:, :, start_idx:end_idx, start_idx:end_idx] = output
-                    #     real_output[reconstructed_circle == 0] = 0
-                    #     output = real_output
-                    # print("mean and std of reconstruction: ", output[0, 0, :, :].mean(), output[0, 0, :, :].std())
-                    output = output.transpose(1, 2, 3, 0)[0]
-
-                    return output
-
-            self.iradon_function = _iradon
-
-        elif self.rec_process == Rec_Modes.TOMODL_CPU.value:
-            resnet_options_dict = {
-                "number_layers": 8,
-                "kernel_size": 3,
-                "features": 64,
-                "in_channels": 1,
-                "out_channels": 1,
-                "stride": 1,
-                "use_batch_norm": True,
-                "init_method": "xavier",
-                "device": torch.device("cpu"),
-            }
-
-            self.tomodl_dictionary = {
-                "use_torch_radon": True,
-                "metric": "psnr",
-                "K_iterations": self.iterations,
-                "number_projections": sinogram.shape[1],
-                "acceleration_factor": 20,
-                "lambda": 0.5,
-                "is_half_rotation": self.is_half_rotation,
-                "use_shared_weights": True,
-                "denoiser_method": "resnet",
-                "resnet_options": resnet_options_dict,
-                "in_channels": 1,
-                "out_channels": 1,
-                "device": torch.device("cpu"),
-                "iter_conjugate": 5,
-            }
-
-            self.iradon_functor = ToMoDL(self.tomodl_dictionary)
-
-            __location__ = os.path.realpath(os.path.join(os.getcwd(), os.path.dirname(__file__)))
-            if sinogram.shape[0] < 256:
-                artifact_path = os.path.join(__location__, "tomodl100_state_dict.ckpt")
-            else:
-
-                artifact_path = os.path.join(__location__, "tomodl500_sd.ckpt")
-            tomodl_checkpoint = torch.load(artifact_path, map_location=torch.device("cpu"), weights_only=True)
-
-            self.iradon_functor.load_state_dict(tomodl_checkpoint, strict=True)
-            self.iradon_functor.to(torch.device("cpu"))
-            self.iradon_functor.eval()
-
-            radon24 = radon_thrad(
-                self.angles_torch,
-                circle=self.clip_to_circle,
-                ratio_circle=1,
-                filter_name=None,
-                device="cpu",
-            )
-
-            def _iradon(sino):
-                with torch.inference_mode():
-                    sino = sino.transpose(2, 0, 1)
-                    sino = torch.from_numpy(sino[:, None, :, :])
-                    sino = ramp_filter_torch(sino, device="cpu")
-                    reconstruction = radon24.filter_backprojection(sino)
-                    # save mean and std of reconstruction for each image in the batch
-                    # make reconstruction to cpu to apply median filter
-                    reconstruction_new = reconstruction.clone().numpy()
-                    mean_reconstruction, std_reconstruction = mean_std_median_filter(reconstruction_new)
-
-                    mean_reconstruction = torch.from_numpy(mean_reconstruction)
-                    std_reconstruction = torch.from_numpy(std_reconstruction)
-                    # median filter the reconstruction
-                    reconstruction = normalize_images_zscore(reconstruction)
-                    # median filter the reconstruction
-                    output = self.iradon_functor(reconstruction)[
-                        "dc" + str(self.tomodl_dictionary["K_iterations"])
-                    ].cpu()
-                    output = normalize_images_zscore(output)
-                    # # undo the normalization with mean and std of reconstruction
-                    output = output * std_reconstruction.unsqueeze(1).unsqueeze(1) + mean_reconstruction.unsqueeze(
-                        1
-                    ).unsqueeze(1)
-                    # output shape (B, 1, Q, Q)
-                    output = np.asarray(output.numpy())
-                    output = output.transpose(1, 2, 3, 0)[0]
-
-                    return output
-
-            self.iradon_function = _iradon
+        elif self.rec_process in (Rec_Modes.TOMODL_GPU.value, Rec_Modes.TOMODL_CPU.value):
+            dev = device if self.rec_process == Rec_Modes.TOMODL_GPU.value else torch.device("cpu")
+            self.iradon_function = self._deep_iradon(sinogram, "resnet", dev)
 
         elif self.rec_process == Rec_Modes.TWIST_CPU.value:
 
@@ -1021,177 +947,9 @@ class OPTProcessor:
                 sino[..., 0], A, AT, 0.01, twist_dictionary, true_img=AT(sino[..., 0])
             )[0][..., None]
 
-        elif self.rec_process == Rec_Modes.UNET_GPU.value:
-
-            resnet_options_dict = {
-                "number_layers": 8,
-                "kernel_size": 3,
-                "features": 64,
-                "in_channels": 1,
-                "out_channels": 1,
-                "stride": 1,
-                "use_batch_norm": True,
-                "init_method": "xavier",
-                "device": device,
-            }
-
-            self.tomodl_dictionary = {
-                "use_torch_radon": True,
-                "metric": "psnr",
-                "K_iterations": self.iterations,
-                "number_projections": sinogram.shape[1],
-                "acceleration_factor": 20,
-                "lambda": 0.5,
-                "is_half_rotation": self.is_half_rotation,
-                "use_shared_weights": True,
-                "denoiser_method": "U-Net",
-                "resnet_options": resnet_options_dict,
-                "in_channels": 1,
-                "out_channels": 1,
-                "device": device,
-                "iter_conjugate": 5,
-            }
-            self.iradon_functor = ToMoDL(self.tomodl_dictionary)
-
-            __location__ = os.path.realpath(os.path.join(os.getcwd(), os.path.dirname(__file__)))
-            if sinogram.shape[0] <= 128:
-                artifact_path = os.path.join(__location__, "tomodl128_Unet_sd.ckpt")
-            elif 128 < sinogram.shape[0] <= 256:
-                artifact_path = os.path.join(__location__, "tomodl256_Unet_sd.ckpt")
-            else:
-                artifact_path = os.path.join(__location__, "tomodl512_Unet_sd.ckpt")
-            tomodl_checkpoint = torch.load(artifact_path, map_location=device, weights_only=True)
-
-            # tomodl_checkpoint["state_dict"] = {
-            #     k.replace("model.", ""): v for k, v in tomodl_checkpoint["state_dict"].items()
-            # }
-            self.iradon_functor.load_state_dict(tomodl_checkpoint, strict=True)
-            self.iradon_functor.to(device)
-            self.iradon_functor.eval()
-
-            radon24 = radon_thrad(
-                self.angles_torch, circle=self.clip_to_circle, ratio_circle=1, filter_name=None, device=device
-            )
-
-            def _iradon(sino):
-                with torch.inference_mode():
-                    sino = sino.transpose(2, 0, 1)
-                    sino = torch.from_numpy(sino[:, None, :, :]).to(device)
-                    sino = ramp_filter_torch(sino, device=device)
-                    reconstruction = radon24.filter_backprojection(sino)
-                    # save mean and std of reconstruction for each image in the batch
-                    # make reconstruction to cpu to apply median filter
-                    reconstruction_new = reconstruction.clone().cpu().numpy()
-                    mean_reconstruction, std_reconstruction = mean_std_median_filter(reconstruction_new)
-
-                    mean_reconstruction = torch.from_numpy(mean_reconstruction)
-                    std_reconstruction = torch.from_numpy(std_reconstruction)
-                    # median filter the reconstruction
-                    reconstruction = normalize_images_zscore(reconstruction)
-                    # median filter the reconstruction
-                    output = self.iradon_functor(reconstruction)[
-                        "dc" + str(self.tomodl_dictionary["K_iterations"])
-                    ].cpu()
-                    output = normalize_images_zscore(output)
-                    # # undo the normalization with mean and std of reconstruction
-                    output = output * std_reconstruction.unsqueeze(1).unsqueeze(1) + mean_reconstruction.unsqueeze(
-                        1
-                    ).unsqueeze(1)
-                    # output shape (B, 1, Q, Q)
-                    output = np.asarray(output.numpy())
-                    output = output.transpose(1, 2, 3, 0)[0]
-
-                    return output
-
-            self.iradon_function = _iradon
-
-        elif self.rec_process == Rec_Modes.UNET_CPU.value:
-            resnet_options_dict = {
-                "number_layers": 8,
-                "kernel_size": 3,
-                "features": 64,
-                "in_channels": 1,
-                "out_channels": 1,
-                "stride": 1,
-                "use_batch_norm": True,
-                "init_method": "xavier",
-                "device": torch.device("cpu"),
-            }
-
-            self.tomodl_dictionary = {
-                "use_torch_radon": True,
-                "metric": "psnr",
-                "K_iterations": self.iterations,
-                "number_projections": sinogram.shape[1],
-                "acceleration_factor": 20,
-                "lambda": 0.5,
-                "is_half_rotation": self.is_half_rotation,
-                "use_shared_weights": True,
-                "denoiser_method": "U-Net",
-                "resnet_options": resnet_options_dict,
-                "in_channels": 1,
-                "out_channels": 1,
-                "device": torch.device("cpu"),
-                "iter_conjugate": 5,
-            }
-
-            self.iradon_functor = ToMoDL(self.tomodl_dictionary)
-
-            __location__ = os.path.realpath(os.path.join(os.getcwd(), os.path.dirname(__file__)))
-            if sinogram.shape[0] <= 128:
-                artifact_path = os.path.join(__location__, "tomodl128_Unet_sd.ckpt")
-            elif 128 < sinogram.shape[0] <= 256:
-                artifact_path = os.path.join(__location__, "tomodl256_Unet_sd.ckpt")
-            else:
-                artifact_path = os.path.join(__location__, "tomodl512_Unet_sd.ckpt")
-            tomodl_checkpoint = torch.load(artifact_path, map_location=torch.device("cpu"), weights_only=True)
-
-            # tomodl_checkpoint["state_dict"] = {
-            #     k.replace("model.", ""): v for k, v in tomodl_checkpoint["state_dict"].items()
-            # }
-            self.iradon_functor.load_state_dict(tomodl_checkpoint, strict=True)
-            self.iradon_functor.to(torch.device("cpu"))
-            self.iradon_functor.eval()
-
-            radon24 = radon_thrad(
-                self.angles_torch,
-                circle=self.clip_to_circle,
-                ratio_circle=1,
-                filter_name=None,
-                device="cpu",
-            )
-
-            def _iradon(sino):
-                with torch.inference_mode():
-                    sino = sino.transpose(2, 0, 1)
-                    sino = torch.from_numpy(sino[:, None, :, :])
-                    sino = ramp_filter_torch(sino, device="cpu")
-                    reconstruction = radon24.filter_backprojection(sino)
-                    # save mean and std of reconstruction for each image in the batch
-                    # make reconstruction to cpu to apply median filter
-                    reconstruction_new = reconstruction.clone().numpy()
-                    mean_reconstruction, std_reconstruction = mean_std_median_filter(reconstruction_new)
-
-                    mean_reconstruction = torch.from_numpy(mean_reconstruction)
-                    std_reconstruction = torch.from_numpy(std_reconstruction)
-                    # median filter the reconstruction
-                    reconstruction = normalize_images_zscore(reconstruction)
-                    # median filter the reconstruction
-                    output = self.iradon_functor(reconstruction)[
-                        "dc" + str(self.tomodl_dictionary["K_iterations"])
-                    ].cpu()
-                    output = normalize_images_zscore(output)
-                    # # undo the normalization with mean and std of reconstruction
-                    output = output * std_reconstruction.unsqueeze(1).unsqueeze(1) + mean_reconstruction.unsqueeze(
-                        1
-                    ).unsqueeze(1)
-                    # output shape (B, 1, Q, Q)
-                    output = np.asarray(output.numpy())
-                    output = output.transpose(1, 2, 3, 0)[0]
-
-                    return output
-
-            self.iradon_function = _iradon
+        elif self.rec_process in (Rec_Modes.UNET_GPU.value, Rec_Modes.UNET_CPU.value):
+            dev = device if self.rec_process == Rec_Modes.UNET_GPU.value else torch.device("cpu")
+            self.iradon_function = self._deep_iradon(sinogram, "U-Net", dev)
 
         reconstruction = self.iradon_function(sinogram)
 

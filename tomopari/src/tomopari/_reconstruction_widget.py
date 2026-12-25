@@ -28,75 +28,67 @@ Created:
 """
 
 # %%
-import os
 from .processors.OPTProcessor import OPTProcessor
 from .processors.functions_utils import *
 from .widget_settings import Settings, Combo_box
+from ._ui_helpers import (
+    BarThread,
+    WIDGET_STYLE,
+    choose_layer,
+    make_button,
+    make_card,
+    make_form,
+    make_header,
+    make_scroll_page,
+    status_label,
+    tab_bar_style,
+    theme_text_color,
+)
 import gc
 import torch
 import datetime
 import dask.array as da
-from magicgui import magic_factory
 import napari
 from qtpy.QtWidgets import (
-    QVBoxLayout,
-    QSplitter,
-    QHBoxLayout,
     QWidget,
-    QPushButton,
-    QTabWidget,
-    QFormLayout,
     QComboBox,
-    QLabel,
+    QVBoxLayout,
+    QTabWidget,
     QProgressBar,
     QRadioButton,
     QButtonGroup,
     QCheckBox,
-    QFrame,
 )
-from qtpy.QtCore import Qt, QThread, Signal
-from napari.layers import Image
 import numpy as np
 from napari.qt.threading import thread_worker
 from time import time
-import scipy.ndimage as ndi
 from enum import Enum
-
-import zarr
-import tempfile
-from pathlib import Path
-import numpy as np
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 
+# Memory used to read a lazy (dask) sinogram ahead of the reconstruction batches.
+READ_BLOCK_BYTES = 256 * 1024**2
 
-# this thread is used to update the progress bar
-class BarThread(QThread):
-    """Thread used to update a progress bar during reconstruction.
 
-    Computes a percent completion based on:
-        value, min, max → emits progressChanged(int)
+def sinogram_batches(sinos, start, stop, batch_size):
+    """Yield (slice index, batch) of a (theta, Q, Z) or (Q, theta, Z) sinogram.
 
-    Signals:
-        progressChanged (int): Percentage (0–100).
-
-    Attributes:
-        min (int): Lower bound of the progress range.
-        max (int): Upper bound of the progress range.
-        value (int): Current progress position.
+    A dask array is read in blocks of several batches: computing one batch at a
+    time reads every projection file again for each batch.
     """
+    block_size = batch_size
+    if isinstance(sinos, da.Array):
+        slice_bytes = sinos.shape[0] * sinos.shape[1] * sinos.dtype.itemsize
+        block_size = batch_size * max(1, int(READ_BLOCK_BYTES // (slice_bytes * batch_size)))
 
-    progressChanged = Signal(int)
-
-    def __init__(self, parent=None):
-        super(BarThread, self).__init__(parent)
-        self.max = 1
-        self.min = 0
-        self.value = 1
-
-    def run(self):
-        percent = (self.value - self.min) / (self.max - self.min) * 100
-        self.progressChanged.emit(int(percent))
+    for block_start in range(start, stop, block_size):
+        block = sinos[:, :, block_start : min(block_start + block_size, stop)]
+        if isinstance(block, da.Array):
+            block = block.compute()
+        for offset in range(0, block.shape[2], batch_size):
+            batch = block[:, :, offset : offset + batch_size]
+            first = block_start + offset
+            yield slice(first, first + batch.shape[2]), batch
 
 
 class Rec_modes(Enum):
@@ -213,327 +205,259 @@ class ReconstructionWidget(QTabWidget):
         self.set_tab_style()
 
     def setup_ui_basic(self):
-        """Initialize the Basic Mode reconstruction tab.
+        """Basic mode: input layer, a few settings and the reconstruction."""
+        scroll, layout = make_scroll_page()
+        self.addTab(scroll, "Basic Mode")
+        make_header("ToMoPari", "Fast reconstruction of optical and X-ray tomography", layout)
 
-        Creates widgets for:
-            • Layer selection
-            • Compression
-            • Reconstruction method (CPU/GPU, FBP/TWIST/etc.)
-            • Rotation-axis mode
-            • Smoothing level
-            • Basic reconstruction button + progress bar
-        """
-
-        def add_section(_layout, _title):
-            _layout.addWidget(QLabel(_title))
-            _layout.addWidget(QSplitter(Qt.Vertical))
-
-        # Tab 1 - Basic settings and reconstruction
-
-        # i) add a tab widget
-        self.acquisition_params_widget_basic = QWidget()
-        self.addTab(self.acquisition_params_widget_basic, "Basic Mode")
-
-        # ii) layout
-        self.basic_reconstruction_layout = QVBoxLayout()
-        self.basic_reconstruction_widget = QWidget()
-        # self.basic_reconstruction_layout.addWidget(QLabel("Basic reconstruction"))
-        self.basic_reconstruction_layout.addWidget(self.basic_reconstruction_widget)
-
-        self.choose_layer_widget_basic = choose_layer()
-        self.choose_layer_widget_basic.call_button.visible = False
-        self.add_magic_function(self.choose_layer_widget_basic, self.basic_reconstruction_layout)
-        select_button = QPushButton("Select image layer")
-        select_button.clicked.connect(self.select_layer_basic)
-        self.basic_reconstruction_layout.addWidget(select_button)
-
-        settings_layout = QVBoxLayout()
-        add_section(settings_layout, "Settings")
-        self.basic_reconstruction_layout.addLayout(settings_layout)
-        # remove space between Select image layer and settings
-        self.createSettingsBasic(settings_layout)
-        self.acquisition_params_widget_basic.setLayout(self.basic_reconstruction_layout)
+        self.choose_layer_widget_basic, self.input_status_basic = self._build_input_card(
+            layout, self.select_layer_basic
+        )
+        self.createSettingsBasic(layout)
+        layout.addStretch(1)
 
     def setup_ui_advanced(self):
-        """Initialize the Advanced Mode reconstruction tab.
+        """Advanced mode: alignment, flat field, sizes, slices and output."""
+        scroll, layout = make_scroll_page()
+        self.addTab(scroll, "Advanced Mode")
+        make_header("ToMoPari", "Full control of the reconstruction", layout)
 
-        Adds advanced controls including:
-            • Manual & automatic axis alignment
-            • Flat-field correction
-            • Reconstruction size control
-            • Filter selection
-            • Slice selection (single, multiple, full volume)
-            • Batch size configuration
-            • 16-bit output conversion toggle
-        """
+        self.choose_layer_widget_advanced, self.input_status_advanced = self._build_input_card(
+            layout, self.select_layer_advanced
+        )
+        self.createSettingsAdvanced(layout)
+        layout.addStretch(1)
 
-        def add_section(_layout, _title):
-            _layout.addWidget(QLabel(_title))
-            _layout.addWidget(QSplitter(Qt.Vertical))
+    def _build_input_card(self, layout, on_select):
+        """The "1 Input" card; returns the layer picker and the status label."""
+        card = make_card("1  Input sinogram", layout)
+        picker = choose_layer()
+        picker.call_button.visible = False
+        picker.labels = False
+        native = picker.native
+        for container in [native, *native.findChildren(QWidget, "magicgui.QWidget")]:
+            container.setObjectName("magicrow")  # transparent, see the style
+            if container.layout() is not None:
+                container.layout().setContentsMargins(0, 0, 0, 0)
+        for combo in native.findChildren(QComboBox):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(10)
+        self.add_magic_function(picker, card)
+        make_button(card, "Select image layer", on_select)
+        status = status_label(card, "No image layer selected")
+        return picker, status
 
-        # Tab 1 - Basic settings and reconstruction
+    def createSettingsBasic(self, layout):
+        """Create the basic-mode controls and the reconstruction button."""
+        card = make_card("2  Settings", layout)
+        form = make_form(card)
 
-        # i) add a tab widget
-        self.acquisition_params_widget_advanced = QWidget()
-        self.addTab(self.acquisition_params_widget_advanced, "Advanced Mode")
-
-        # ii) layout
-        self.advanced_reconstruction_layout = QVBoxLayout()
-        self.advanced_reconstruction_widget = QWidget()
-        # self.advanced_reconstruction_layout.addWidget(QLabel("Advanced reconstruction"))
-        self.advanced_reconstruction_layout.addWidget(self.advanced_reconstruction_widget)
-
-        self.choose_layer_widget_advanced = choose_layer()
-        self.choose_layer_widget_advanced.call_button.visible = False
-        self.add_magic_function(self.choose_layer_widget_advanced, self.advanced_reconstruction_layout)
-        select_button = QPushButton("Select image layer")
-        select_button.clicked.connect(self.select_layer_advanced)
-        self.advanced_reconstruction_layout.addWidget(select_button)
-
-        settings_layout = QVBoxLayout()
-        add_section(settings_layout, "Settings")
-        self.advanced_reconstruction_layout.addLayout(settings_layout)
-        self.createSettingsAdvanced(settings_layout)
-        self.acquisition_params_widget_advanced.setLayout(self.advanced_reconstruction_layout)
-
-    def createSettingsBasic(self, slayout):
-        """Create all configurable basic-mode controls.
-
-        Includes widgets for:
-            • Half rotation
-            • Automatic axis alignment
-            • Compression level
-            • Reconstruction method
-            • Smoothing mode
-            • Axis order
-
-        Also adds:
-            • Basic reconstruction start button
-            • Progress bar
-        """
-        self.is_half_rotation_basic = Settings(
-            "Half-rotation (angles 0-180)",
-            dtype=bool,
-            initial=False,
-            layout=slayout,
+        self.reconbox_basic = Combo_box(
+            name="Method",
+            initial=Rec_modes.FBP_GPU.value,
+            choices=Rec_modes,
+            layout=form,
             write_function=self.set_opt_processor_basic,
         )
-
-        self.registerbox_basic = Settings(
-            "Automatic axis alignment",
-            dtype=bool,
-            initial=False,
-            layout=slayout,
-            write_function=self.set_opt_processor_basic,
-        )
+        self.fast_mode_basic = QCheckBox("FAST mode")
+        self.fast_mode_basic.setToolTip("Use the U-Net version of ToMoDL")
+        self.fast_mode_basic.setVisible(False)
+        self.fast_mode_basic.toggled.connect(self.set_opt_processor_basic)
+        form.addRow(self.fast_mode_basic)
 
         self.compression_basic = Combo_box(
             name="Compression",
             initial=Compression_modes.LOW.value,
             choices=Compression_modes,
-            layout=slayout,
+            layout=form,
             write_function=self.set_opt_processor_basic,
         )
-
-        # create combobox for reconstruction method
-        self.reconbox_basic = Combo_box(
-            name="Reconstruction method",
-            initial=Rec_modes.FBP_GPU.value,
-            choices=Rec_modes,
-            layout=slayout,
-            write_function=self.set_opt_processor_basic,
+        self.compression_basic.combo.setToolTip(
+            "Detector width of the reconstruction: HIGH 128 px, MEDIUM 256 px, LOW 512 px, NO full size"
         )
-        self.fast_mode_basic = QCheckBox("FAST mode")
-        self.fast_mode_basic.setVisible(False)
-        self.fast_mode_basic.toggled.connect(self.set_opt_processor_basic)
-        self.reconbox_basic.combo.currentIndexChanged.connect(self.update_basic_fast_mode_visibility)
-        slayout.addWidget(self.fast_mode_basic)
-
         self.smoothingbox_basic = Combo_box(
             name="Smoothing",
             initial=Smoothing_modes.MEDIUM.value,
             choices=Smoothing_modes,
-            layout=slayout,
+            layout=form,
             write_function=self.set_opt_processor_basic,
         )
+        self.smoothingbox_basic.combo.setToolTip("ToMoDL iterations: LOW 2, MEDIUM 4, HIGH 6")
 
         self.orderbox_basic = Combo_box(
             name="Rotation axis",
             initial=Order_Modes.Vertical.value,
             choices=Order_Modes,
-            layout=slayout,
+            layout=form,
             write_function=self.set_opt_processor_basic,
         )
-        # add space and the end of the layout
-        slayout.addSpacing(300)
-        # add calculate psf button
-        calculate_btn = QPushButton("Basic reconstruct")
-        calculate_btn.clicked.connect(self.stack_reconstruction_basic)
-        slayout.addWidget(calculate_btn)
-
-        self.progressBar_basic = QProgressBar()
-        slayout.addWidget(self.progressBar_basic)
-
-    def createSettingsAdvanced(self, slayout):
-        """Create all advanced-mode UI controls.
-
-        Adds widgets for:
-            • Flat-field correction
-            • Manual / automatic axis alignment
-            • Volume resizing
-            • Reconstruction filter selection
-            • Slice selection mode (full, one slice, multiple)
-            • Batch size
-            • Rotation axis ordering
-            • Color inversion
-            • 16-bit conversion
-            • Progress bar and reconstruction trigger
-        """
-        self.is_half_rotation_advanced = Settings(
-            "Half-rotation (angles 0-180)",
+        self.is_half_rotation_basic = Settings(
+            "Half rotation (0-180\u00b0)",
             dtype=bool,
             initial=False,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
+            layout=form,
+            write_function=self.set_opt_processor_basic,
         )
-
-        self.registerbox_advanced = Settings(
+        self.registerbox_basic = Settings(
             "Automatic axis alignment",
             dtype=bool,
             initial=False,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
+            layout=form,
+            write_function=self.set_opt_processor_basic,
         )
 
+        self.settings_cards_basic = [card.parentWidget()]
+        self.reconstruct_button_basic = make_button(
+            layout, "Reconstruct", self.stack_reconstruction_basic, primary=True
+        )
+        self.progressBar_basic = self._build_progress_bar(layout)
+        self.run_status_basic = status_label(layout)
+
+        self.reconbox_basic.combo.currentIndexChanged.connect(self.update_basic_fast_mode_visibility)
+        self.reconbox_basic.combo.currentIndexChanged.connect(self.update_enabled_basic)
+        self.update_enabled_basic()
+
+    def createSettingsAdvanced(self, layout):
+        """Create the advanced-mode controls and the reconstruction button."""
+        write = self.set_opt_processor_advanced
+
+        # --- method ------------------------------------------------------
+        method_card = make_card("2  Method", layout)
+        form = make_form(method_card)
+        self.reconbox_advanced = Combo_box(
+            name="Method",
+            initial=Rec_modes.FBP_GPU.value,
+            choices=Rec_modes,
+            layout=form,
+            write_function=write,
+        )
+        self.fast_mode_advanced = QCheckBox("FAST mode")
+        self.fast_mode_advanced.setToolTip("Use the U-Net version of ToMoDL")
+        self.fast_mode_advanced.setVisible(False)
+        self.fast_mode_advanced.toggled.connect(write)
+        form.addRow(self.fast_mode_advanced)
+        self.iterations_advanced = Settings("Smoothing level", dtype=int, initial=2, layout=form, write_function=write)
+        self.iterations_advanced.sbox.setToolTip("Number of ToMoDL iterations")
+        self.filterbox_advanced = Combo_box(
+            name="FBP filter",
+            initial=Filter_modes.RAMP.value,
+            choices=Filter_modes,
+            layout=form,
+            write_function=write,
+        )
+        self.reshapebox_advanced = Settings(
+            "Resize volume", dtype=bool, initial=True, layout=form, write_function=write
+        )
+        self.resizebox_advanced = Settings(
+            "Reconstruction size", dtype=int, initial=128, layout=form, write_function=write
+        )
+        self.clipcirclebox_advanced = Settings(
+            "Clip to circle", dtype=bool, initial=True, layout=form, write_function=write
+        )
+
+        # --- geometry and preprocessing ----------------------------------
+        geometry_card = make_card("3  Geometry", layout)
+        form = make_form(geometry_card)
+        self.orderbox_advanced = Combo_box(
+            name="Rotation axis",
+            initial=Order_Modes.Vertical.value,
+            choices=Order_Modes,
+            layout=form,
+            write_function=write,
+        )
+        self.is_half_rotation_advanced = Settings(
+            "Half rotation (0-180\u00b0)", dtype=bool, initial=False, layout=form, write_function=write
+        )
+        self.registerbox_advanced = Settings(
+            "Automatic axis alignment", dtype=bool, initial=False, layout=form, write_function=write
+        )
         self.manualalignbox_advanced = Settings(
-            "Manual axis alignment",
-            dtype=bool,
-            initial=False,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
+            "Manual axis alignment", dtype=bool, initial=False, layout=form, write_function=write
         )
-
         self.alignbox_advanced = Settings(
-            "Axis shift",
+            "Axis shift (px)",
             dtype=float,
             vmin=-500,
             vmax=500,
             initial=0,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
-        )
-
-        self.reshapebox_advanced = Settings(
-            "Reshape volume", dtype=bool, initial=True, layout=slayout, write_function=self.set_opt_processor_advanced
-        )
-
-        self.resizebox_advanced = Settings(
-            "Reconstruction size",
-            dtype=int,
-            initial=128,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
+            layout=form,
+            write_function=write,
         )
         self.flat_correction_advanced = Settings(
-            "Flat-field correction",
-            dtype=bool,
-            initial=False,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
+            "Flat-field correction", dtype=bool, initial=False, layout=form, write_function=write
         )
 
-        # create combobox for reconstruction method
-        self.reconbox_advanced = Combo_box(
-            name="Reconstruction method",
-            initial=Rec_modes.FBP_GPU.value,
-            choices=Rec_modes,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
-        )
-        self.fast_mode_advanced = QCheckBox("FAST mode")
-        self.fast_mode_advanced.setVisible(False)
-        self.fast_mode_advanced.toggled.connect(self.set_opt_processor_advanced)
-        self.reconbox_advanced.combo.currentIndexChanged.connect(self.update_fast_mode_visibility)
-        slayout.addWidget(self.fast_mode_advanced)
-        self.clipcirclebox_advanced = Settings(
-            "Clip to circle", dtype=bool, initial=True, layout=slayout, write_function=self.set_opt_processor_advanced
-        )
-
-        # self.filterbox_advanced = Settings(
-        #     "Use filtering", dtype=bool, initial=True, layout=slayout, write_function=self.set_opt_processor_advanced
-        # )
-        self.filterbox_advanced = Combo_box(
-            name="Filter",
-            initial=Filter_modes.RAMP.value,
-            choices=Filter_modes,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
-        )
-        self.iterations_advanced = Settings(
-            "Smoothing Level", dtype=int, initial=2, layout=slayout, write_function=self.set_opt_processor_advanced
-        )
-        radio_layout = QHBoxLayout()
-
-        # self.fullvolume_advanced = Settings(
-        #     "Full volume", dtype=bool, initial=True, layout=radio_layout, write_function=self.set_opt_processor_advanced
-        # )
-        # self.is_reconstruct_one_advanced = Settings(
-        #     "One slice", dtype=bool, initial=False, layout=radio_layout, write_function=self.set_opt_processor_advanced
-        # )
+        # --- slices and output -------------------------------------------
+        output_card = make_card("4  Slices and output", layout)
+        radio_layout = QVBoxLayout()  # stacked, to fit a narrow dock
         self.fullvolume_advanced_mode = QRadioButton("Full volume")
         self.one_slice_advanced_mode = QRadioButton("One slice")
         self.multiple_slices_advanced = QRadioButton("Slices")
-        self.fullvolume_advanced_mode.setChecked(True)  # Full volume = True
-        self.one_slice_advanced_mode.setChecked(False)  # One slice = False
-        self.multiple_slices_advanced.setChecked(False)  # Multiple slices = False
-        # Add to button group for mutual exclusivity
+        self.multiple_slices_advanced.setToolTip("Slices 0 to the slice number")
+        self.fullvolume_advanced_mode.setChecked(True)
         self.radio_group_advanced = QButtonGroup()
         self.radio_group_advanced.addButton(self.fullvolume_advanced_mode, 0)  # id 0 -> Full volume
         self.radio_group_advanced.addButton(self.one_slice_advanced_mode, 1)  # id 1 -> One slice
         self.radio_group_advanced.addButton(self.multiple_slices_advanced, 2)  # id 2 -> Multiple slices
         self.radio_group_advanced.setExclusive(True)
+        self.radio_group_advanced.idClicked.connect(write)
+        for button in self.radio_group_advanced.buttons():
+            radio_layout.addWidget(button)
+        output_card.addLayout(radio_layout)
 
-        # Connect signal to update function
-        self.radio_group_advanced.idClicked.connect(self.set_opt_processor_advanced)
-
-        # Add to layout
-        radio_layout.addWidget(self.fullvolume_advanced_mode)
-        radio_layout.addWidget(self.one_slice_advanced_mode)
-        radio_layout.addWidget(self.multiple_slices_advanced)
-        # Add layout to slayout
-        slayout.addLayout(radio_layout)
-        self.slices_advanced = Settings(
-            "Slice #", dtype=int, initial=0, layout=slayout, write_function=self.set_opt_processor_advanced
-        )
-        self.batch_size_advanced = Settings(
-            "Batch size", dtype=int, initial=32, layout=slayout, write_function=self.set_opt_processor_advanced
-        )
-
-        self.orderbox_advanced = Combo_box(
-            name="Rotation axis",
-            initial=Order_Modes.Vertical.value,
-            choices=Order_Modes,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
-        )
+        form = make_form(output_card)
+        self.slices_advanced = Settings("Slice #", dtype=int, initial=0, layout=form, write_function=write)
+        self.batch_size_advanced = Settings("Batch size", dtype=int, initial=32, layout=form, write_function=write)
+        self.batch_size_advanced.sbox.setToolTip("Slices per GPU batch; lower it if the GPU runs out of memory")
         self.invert_color_advanced = Settings(
-            "Invert colors", dtype=bool, initial=False, layout=slayout, write_function=self.set_opt_processor_advanced
+            "Invert colors", dtype=bool, initial=False, layout=form, write_function=write
         )
         self.output_conversion_advanced = Settings(
-            "16-bit conversion",
-            dtype=bool,
-            initial=True,
-            layout=slayout,
-            write_function=self.set_opt_processor_advanced,
+            "16-bit conversion", dtype=bool, initial=True, layout=form, write_function=write
         )
 
-        # add calculate psf button
-        calculate_btn = QPushButton("Advanced reconstruct")
-        calculate_btn.clicked.connect(self.stack_reconstruction_advanced)
-        slayout.addWidget(calculate_btn)
+        self.settings_cards_advanced = [c.parentWidget() for c in (method_card, geometry_card, output_card)]
+        self.reconstruct_button_advanced = make_button(
+            layout, "Reconstruct", self.stack_reconstruction_advanced, primary=True
+        )
+        self.progressBar_advanced = self._build_progress_bar(layout)
+        self.run_status_advanced = status_label(layout)
 
-        self.progressBar_advanced = QProgressBar()
-        slayout.addWidget(self.progressBar_advanced)
+        # grey out the controls that have no effect with the current choices
+        self.reconbox_advanced.combo.currentIndexChanged.connect(self.update_fast_mode_visibility)
+        for signal in (
+            self.reconbox_advanced.combo.currentIndexChanged,
+            self.reshapebox_advanced.sbox.toggled,
+            self.registerbox_advanced.sbox.toggled,
+            self.manualalignbox_advanced.sbox.toggled,
+            self.radio_group_advanced.buttonToggled,
+        ):
+            signal.connect(self.update_enabled_advanced)
+        self.update_enabled_advanced()
+
+    def _build_progress_bar(self, layout):
+        bar = QProgressBar()
+        bar.setTextVisible(False)
+        layout.addWidget(bar)
+        return bar
+
+    def update_enabled_basic(self, *args):
+        """Smoothing only applies to ToMoDL."""
+        self.smoothingbox_basic.set_enabled(
+            self.reconbox_basic.current_data in {Rec_modes.TOMODL_GPU.value, Rec_modes.TOMODL_CPU.value}
+        )
+
+    def update_enabled_advanced(self, *args):
+        """Grey out the settings that the current choices do not use."""
+        method = self.reconbox_advanced.current_data
+        self.iterations_advanced.set_enabled(method in {Rec_modes.TOMODL_GPU.value, Rec_modes.TOMODL_CPU.value})
+        self.filterbox_advanced.set_enabled(method in {Rec_modes.FBP_GPU.value, Rec_modes.FBP_CPU.value})
+        self.batch_size_advanced.set_enabled(method in {Rec_modes.FBP_GPU.value, Rec_modes.TOMODL_GPU.value})
+        self.resizebox_advanced.set_enabled(self.reshapebox_advanced.val)
+        self.alignbox_advanced.set_enabled(
+            self.manualalignbox_advanced.val and not self.registerbox_advanced.val
+        )
+        self.slices_advanced.set_enabled(not self.fullvolume_advanced_mode.isChecked())
 
     def show_image(self, image_values, fullname, min_value=0, max_value=65535, **kwargs):
 
@@ -558,67 +482,89 @@ class ReconstructionWidget(QTabWidget):
             )
             return layer
 
-    def select_layer_basic(self, sinos: Image):
-        """Select input sinogram for basic reconstruction.
+    def select_layer_basic(self, *args):
+        """Use the layer chosen in the basic tab as the input sinogram."""
+        self._select_layer(
+            self.choose_layer_widget_basic, self.input_status_basic, "h_basic", self.start_opt_processor_basic
+        )
 
-        Determines whether the input is 2D or 3D and initializes the OPTProcessor.
+    def select_layer_advanced(self, *args):
+        """Use the layer chosen in the advanced tab as the input sinogram."""
+        self._select_layer(
+            self.choose_layer_widget_advanced,
+            self.input_status_advanced,
+            "h_advanced",
+            self.start_opt_processor_advanced,
+        )
+
+    def _select_layer(self, picker, status, processor_name, start_processor):
+        """Store the input type and name, estimate the flat field, start the processor.
 
         Args:
-            sinos (Image): Napari image layer selected by the user.
+            picker: magicgui layer picker of the tab.
+            status (QLabel): where the selection is shown.
+            processor_name (str): "h_basic" or "h_advanced".
+            start_processor (callable): creates that processor.
         """
-        sinos = self.choose_layer_widget_basic.image.value
+        sinos = picker.image.value
+        if sinos is None:
+            status.setText("No image layer to select")
+            return
 
         if sinos.data.ndim == 3 and sinos.data.shape[2] > 1:
             self.flat_field_advanced = flat_field_estimate(sinos.data[0])
             print(f"Flat-field estimate: {self.flat_field_advanced}")
             self.input_type = "3D"
-            self.imageRaw_name = sinos.name
-            sz, sy, sx = sinos.data.shape
-            print(sz, sy, sx)
-            if not hasattr(self, "h_basic"):
-                self.start_opt_processor_basic()
-            print(f"Selected image layer: {sinos.name}")
-        else:
+        elif sinos.data.ndim == 2:
             self.input_type = "2D"
-            self.imageRaw_name = sinos.name
-            # add dim to the image
-            # sinos.data = np.expand_dims(sinos.data, axis=0)
-            sy, sx = sinos.data.shape
-            print(sy, sx)
-            if not hasattr(self, "h_basic"):
-                self.start_opt_processor_basic()
-            print(f"Selected image layer: {sinos.name}")
+        else:
+            status.setText(f"Unsupported shape {sinos.data.shape}: select a 2D or 3D image")
+            return
 
-    def select_layer_advanced(self, sinos: Image):
-        """Select input sinogram for advanced-mode reconstruction.
+        self.imageRaw_name = sinos.name
+        if not hasattr(self, processor_name):
+            start_processor()
+        print(f"Selected image layer: {sinos.name} {sinos.data.shape}")
+        shape = " \u00d7 ".join(str(n) for n in sinos.data.shape)
+        status.setText(f"\u2713 {sinos.name}  \u00b7  {shape}  \u00b7  {self.input_type}")
 
-        Also computes flat-field estimate for 3D data.
+    def _has_input(self, processor_name, run_status):
+        """Tell the user when there is no usable input layer."""
+        if hasattr(self, processor_name) and self.imageRaw_name in self.viewer.layers:
+            return True
+        run_status.setText("Select an image layer first")
+        return False
+
+    def _start_worker(self, worker, on_result, mode):
+        """Run a reconstruction worker and keep the panel in step with it.
 
         Args:
-            sinos (Image): Selected Napari image layer.
+            worker: napari thread worker.
+            on_result (callable): receives the reconstructed stack.
+            mode (str): "basic" or "advanced".
         """
-        sinos = self.choose_layer_widget_advanced.image.value
+        button = getattr(self, f"reconstruct_button_{mode}")
+        status = getattr(self, f"run_status_{mode}")
+        input_card = getattr(self, f"choose_layer_widget_{mode}").native.parentWidget()
+        cards = [input_card, *getattr(self, f"settings_cards_{mode}")]
+        started = time()
 
-        if sinos.data.ndim == 3 and sinos.data.shape[2] > 1:
-            self.flat_field_advanced = flat_field_estimate(sinos.data[0])
-            print(f"Flat-field estimate: {self.flat_field_advanced}")
-            self.input_type = "3D"
-            self.imageRaw_name = sinos.name
-            sz, sy, sx = sinos.data.shape
-            print(sz, sy, sx)
-            if not hasattr(self, "h_advanced"):
-                self.start_opt_processor_advanced()
-            print(f"Selected image layer: {sinos.name}")
-        else:
-            self.input_type = "2D"
-            self.imageRaw_name = sinos.name
-            # add dim to the image
-            # sinos.data = np.expand_dims(sinos.data, axis=0)
-            sy, sx = sinos.data.shape
-            print(sy, sx)
-            if not hasattr(self, "h_advanced"):
-                self.start_opt_processor_advanced()
-            print(f"Selected image layer: {sinos.name}")
+        def set_running(running):
+            button.setEnabled(not running)
+            button.setText("Reconstructing\u2026" if running else "Reconstruct")
+            for card in cards:  # settings must not change during a run
+                card.setEnabled(not running)
+
+        def show_result(stack):
+            on_result(stack)
+            status.setText(f"\u2713 Done in {time() - started:.1f} s  \u00b7  layer {mode}_{self.imageRaw_name}")
+
+        worker.returned.connect(show_result)
+        worker.errored.connect(lambda error: status.setText(f"\u2717 {type(error).__name__}: {error}"))
+        worker.finished.connect(lambda: set_running(False))
+        set_running(True)
+        status.setText("Running\u2026")
+        worker.start()
 
     def stack_reconstruction_basic(self):
         """Run full-volume or single-slice reconstruction in Basic Mode.
@@ -633,7 +579,12 @@ class ReconstructionWidget(QTabWidget):
 
         Runs in a background thread to keep UI responsive.
         """
+        if not self._has_input("h_basic", self.run_status_basic):
+            return
+        # settings chosen before the layer was selected must apply too
+        self.set_opt_processor_basic()
         self.scale_image_basic = self.viewer.layers[self.imageRaw_name].scale
+        self._found_shift = None
 
         def update_opt_image_basic(stack):
             # stack = next((arg for arg in reversed(args) if isinstance(arg, np.ndarray)), args[-1])
@@ -646,6 +597,8 @@ class ReconstructionWidget(QTabWidget):
                 max_value=65535,
                 scale=self.scale_image_basic,
             )
+            if self._found_shift is not None:
+                self.alignbox_advanced.val = self._found_shift
             print("Stack reconstruction completed")
             gc.collect()
             torch.cuda.empty_cache()
@@ -656,26 +609,7 @@ class ReconstructionWidget(QTabWidget):
             ToDO: Link projections
             """
 
-            raw_sinos = self.get_sinos()
-            if self.input_type == "3D":
-
-                if self.orderbox_basic.val == 0:
-                    # This should preferably remain a view, not a copy
-                    sinos = np.moveaxis(raw_sinos, 1, 2)
-                    self.h_basic.theta, self.h_basic.Q, self.h_basic.Z = sinos.shape
-
-                else:
-                    sinos = np.moveaxis(raw_sinos, 0, 1)
-                    self.h_basic.Q, self.h_basic.theta, self.h_basic.Z = sinos.shape
-                    print(f"Reconstruction sinogram shape: {sinos.shape}")
-            else:
-                # Avoid repeatedly calling get_sinos()
-                sinos = raw_sinos.T[..., None]
-
-                if self.orderbox_basic.val == 0:
-                    self.h_basic.theta, self.h_basic.Q, self.h_basic.Z = sinos.shape
-                else:
-                    self.h_basic.Q, self.h_basic.theta, self.h_basic.Z = sinos.shape
+            sinos = self._oriented_sinograms(self.h_basic, self.orderbox_basic.val)
 
             original_size = self.h_basic.Q
 
@@ -712,7 +646,7 @@ class ReconstructionWidget(QTabWidget):
                     device=device,
                     rotation_factor=rotation_factor,
                 )
-                self.alignbox_advanced.val = shift_value
+                self._found_shift = shift_value
 
             # -------------------------------------------------------------------------
             # Determine the slices to reconstruct
@@ -758,24 +692,11 @@ class ReconstructionWidget(QTabWidget):
             self.bar_thread_basic.max = slice_stop
             time_in = datetime.datetime.now()
             self.global_min, self.global_max = np.inf, -np.inf
-            for batch_start in range(slice_start, slice_stop, batch_size):
-                batch_end = min(batch_start + batch_size, slice_stop)
-                zidx = slice(batch_start, batch_end)
-
-                print(
-                    f"Reconstructing slices {batch_start} to {batch_end - 1}",
-                    end="\r",
-                )
+            for zidx, source in sinogram_batches(sinos, slice_start, slice_stop, batch_size):
+                print(f"Reconstructing slices {zidx.start} to {zidx.stop - 1}", end="\r")
 
                 # Input sinogram layout:
                 #     (theta, detector_pixels, Z)
-                source = sinos[:, :, zidx]
-
-                # Compute only the current batch when sinos is backed by Dask.
-                # This prevents loading the whole sinogram volume into RAM.
-                if isinstance(source, da.Array):
-                    source = source.compute()
-
                 source = source.astype(
                     np.float32,
                     copy=False,
@@ -815,7 +736,7 @@ class ReconstructionWidget(QTabWidget):
                 optVolume[:, :, zidx] = reconstructed_batch
 
                 # Update progress using the actual end of the current batch.
-                self.bar_thread_basic.value = batch_end
+                self.bar_thread_basic.value = zidx.stop
                 self.bar_thread_basic.run()
 
             total_time = datetime.datetime.now() - time_in
@@ -872,8 +793,7 @@ class ReconstructionWidget(QTabWidget):
             return optVolume[0]
 
         self._reconstruction_worker_basic = _reconstruct_basic()
-        self._reconstruction_worker_basic.returned.connect(update_opt_image_basic)
-        self._reconstruction_worker_basic.start()
+        self._start_worker(self._reconstruction_worker_basic, update_opt_image_basic, "basic")
 
     def stack_reconstruction_advanced(self):
         """Run reconstruction using Advanced Mode settings.
@@ -888,7 +808,11 @@ class ReconstructionWidget(QTabWidget):
 
         Output volume is automatically pushed to Napari.
         """
+        if not self._has_input("h_advanced", self.run_status_advanced):
+            return
+        self.set_opt_processor_advanced()
         self.scale_image_advanced = self.viewer.layers[self.imageRaw_name].scale
+        self._found_shift = None
 
         def update_opt_image_advanced(stack):
             # stack = next((arg for arg in reversed(args) if isinstance(arg, np.ndarray)), args[-1])
@@ -901,6 +825,8 @@ class ReconstructionWidget(QTabWidget):
                 max_value=self.global_max,
                 scale=self.scale_image_advanced,
             )
+            if self._found_shift is not None:
+                self.alignbox_advanced.val = self._found_shift
             print("Stack reconstruction completed")
             gc.collect()
             torch.cuda.empty_cache()
@@ -911,28 +837,7 @@ class ReconstructionWidget(QTabWidget):
             ToDO: Link projections
             """
 
-            # Load the sinogram only once
-            # -------------------------------------------------------------------------
-            raw_sinos = self.get_sinos()
-
-            if self.input_type == "3D":
-                if self.orderbox_advanced.val == 0:
-                    # This should preferably remain a view, not a copy
-                    sinos = np.moveaxis(raw_sinos, 1, 2)
-                    self.h_advanced.theta, self.h_advanced.Q, self.h_advanced.Z = sinos.shape
-
-                else:
-                    sinos = np.moveaxis(raw_sinos, 0, 1)
-                    self.h_advanced.Q, self.h_advanced.theta, self.h_advanced.Z = sinos.shape
-
-            else:
-                # Avoid repeatedly calling get_sinos()
-                sinos = raw_sinos.T[..., None]
-
-                if self.orderbox_advanced.val == 0:
-                    self.h_advanced.theta, self.h_advanced.Q, self.h_advanced.Z = sinos.shape
-                else:
-                    self.h_advanced.Q, self.h_advanced.theta, self.h_advanced.Z = sinos.shape
+            sinos = self._oriented_sinograms(self.h_advanced, self.orderbox_advanced.val)
 
             original_size = self.h_advanced.Q
 
@@ -962,12 +867,12 @@ class ReconstructionWidget(QTabWidget):
                     resize_shape=self.resizebox_advanced.val if self.reshapebox_advanced.val else None,
                     bar_thread=self.bar_thread_advanced,
                     type_sino=self.input_type,
-                    order_mode=self.orderbox_basic.val,
+                    order_mode=self.orderbox_advanced.val,
                     clip_to_circle=True,
                     device=device,
                     rotation_factor=rotation_factor,
                 )
-                self.alignbox_advanced.val = shift_value
+                self._found_shift = shift_value
 
             elif self.manualalignbox_advanced.val:
                 shift_value = self.alignbox_advanced.val
@@ -1016,26 +921,15 @@ class ReconstructionWidget(QTabWidget):
 
             time_in = time()
             self.global_min, self.global_max = np.inf, -np.inf
-            for batch_start in range(slice_start, slice_stop, batch_size):
-                batch_end = min(batch_start + batch_size, slice_stop)
-                zidx = slice(batch_start, batch_end)
-
-                print(
-                    f"Reconstructing slices {batch_start} to {batch_end - 1}",
-                    end="\r",
-                )
-
-                source = sinos[:, :, zidx]
-
-                # Compute only this batch when sinos is a Dask array.
-                if isinstance(source, da.Array):
-                    source = source.compute()
+            for zidx, source in sinogram_batches(sinos, slice_start, slice_stop, batch_size):
+                print(f"Reconstructing slices {zidx.start} to {zidx.stop - 1}", end="\r")
 
                 # -------------------------------------------------------------
                 # 2. Convert/correct the batch before resizing
                 # -------------------------------------------------------------
 
                 if self.flat_correction_advanced.val:
+                    source = np.array(source)  # a copy: the input layer stays untouched
                     for image in range(source.shape[2]):
                         image_clahe = np.copy(source[:, :, image])
                         image_clahe = -np.log(image_clahe / flat_field)
@@ -1089,7 +983,7 @@ class ReconstructionWidget(QTabWidget):
                 # -------------------------------------------------------------
                 # 6. Update progress
                 # -------------------------------------------------------------
-                self.bar_thread_advanced.value = batch_end
+                self.bar_thread_advanced.value = zidx.stop
                 self.bar_thread_advanced.run()
 
             print("Computation time total: {} s".format(round(time() - time_in, 3)))
@@ -1150,8 +1044,26 @@ class ReconstructionWidget(QTabWidget):
                 return optVolume[0]
 
         self._reconstruction_worker_advanced = _reconstruct_advanced()
-        self._reconstruction_worker_advanced.returned.connect(update_opt_image_advanced)
-        self._reconstruction_worker_advanced.start()
+        self._start_worker(self._reconstruction_worker_advanced, update_opt_image_advanced, "advanced")
+
+    def _oriented_sinograms(self, processor, order_mode):
+        """Return the input with slices last and record its sizes on `processor`.
+
+        Vertical order gives (theta, Q, Z), horizontal order (Q, theta, Z).
+        A 2D input becomes a volume with one slice.
+        """
+        raw_sinos = self.get_sinos()
+        if self.input_type == "3D":
+            # moveaxis keeps a view, not a copy
+            sinos = np.moveaxis(raw_sinos, 1, 2) if order_mode == 0 else np.moveaxis(raw_sinos, 0, 1)
+        else:
+            sinos = raw_sinos.T[..., None]
+
+        if order_mode == 0:
+            processor.theta, processor.Q, processor.Z = sinos.shape
+        else:
+            processor.Q, processor.theta, processor.Z = sinos.shape
+        return sinos
 
     def get_sinos(self):
         """Return the currently selected sinogram layer.
@@ -1322,48 +1234,14 @@ class ReconstructionWidget(QTabWidget):
 
     def set_tab_style(self):
         self.setDocumentMode(True)
+        self.tabBar().setDrawBase(False)
+        self.setStyleSheet(WIDGET_STYLE)
+        self._apply_theme()
+        try:  # follow napari when the theme is switched
+            self.viewer.events.theme.connect(self._apply_theme)
+        except Exception:
+            pass
 
-        self.tabBar().setStyleSheet("""
-            QTabBar {
-                background: transparent;
-            }
-
-            QTabBar::tab {
-                background-color: #252831;
-                color: #d8d8d8;
-
-                border: 1px solid #3a3d47;
-                border-bottom: none;
-
-                padding: 4px 10px;
-                margin-right: 1px;
-
-                min-width: 70px;
-                min-height: 18px;
-            }
-
-            QTabBar::tab:selected {
-                background-color: #363a45;
-                color: white;
-
-                border-top: 2px solid #8a8f9a;
-            }
-
-            QTabBar::tab:hover:!selected {
-                background-color: #30343e;
-            }
-        """)
-
-        self.setStyleSheet("""
-            QTabWidget::pane {
-                border: none;
-                background: transparent;
-                top: -1px;
-            }
-        """)
-
-
-@magic_factory
-def choose_layer(image: Image):
-    """Layer-selection helper used by magicgui."""
-    pass  # TODO: substitute with a qtwidget without magic functions
+    def _apply_theme(self, *args):
+        """Tab text in the colour of the current napari theme."""
+        self.tabBar().setStyleSheet(tab_bar_style(theme_text_color(self.viewer)))

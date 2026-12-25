@@ -120,13 +120,31 @@ class Settings:
         self.set_func(val)
         if self.write_function is not None:
             change_func.connect(self.write_function)
-        settingLayout = QFormLayout()
-        settingLayout.setFormAlignment(Qt.AlignLeft)
-        lab = QLabel(name)
-        lab.setWordWrap(False)
-        settingLayout.addRow(sbox, lab)
-        layout.addLayout(settingLayout)
+        self.label = None
+        if isinstance(layout, QFormLayout):
+            if dtype == bool:
+                sbox.setText(name)
+                layout.addRow(sbox)
+            else:
+                # let the box follow the panel width instead of a fixed size
+                sbox.setMinimumWidth(70)
+                sbox.setMaximumWidth(16777215)  # Qt's "no maximum"
+                layout.addRow(name, sbox)
+                self.label = layout.labelForField(sbox)
+        else:
+            settingLayout = QFormLayout()
+            settingLayout.setFormAlignment(Qt.AlignLeft)
+            self.label = QLabel(name)
+            self.label.setWordWrap(False)
+            settingLayout.addRow(sbox, self.label)
+            layout.addLayout(settingLayout)
         self.sbox = sbox
+
+    def set_enabled(self, enabled):
+        """Grey out the setting and its label; the value is not changed."""
+        self.sbox.setEnabled(enabled)
+        if self.label is not None:
+            self.label.setEnabled(enabled)
 
     def set_min_max(self, vmin=0, vmax=3):
         vmax = self.dtype(vmax)
@@ -176,6 +194,11 @@ class Combo_box:
         self.write_function = write_function
         self.create_combo_box(name, choices, userdata, width, layout)
         self.choices = choices
+    def set_enabled(self, enabled):
+        """Grey out the combo box and its label; the value is not changed."""
+        self.combo.setEnabled(enabled)
+        self.label.setEnabled(enabled)
+
     @property
     def val(self):
         return self.combo.currentIndex()
@@ -208,12 +231,19 @@ class Combo_box:
 
         # combo.setEditable(True)
         # combo.lineEdit().setAlignment(Qt.AlignCenter)
-        comboLayout = QFormLayout()
-        comboLayout.setFormAlignment(Qt.AlignLeft)
-        lab = QLabel(name)
-        lab.setWordWrap(False)
-        comboLayout.addRow(combo, lab)
-        layout.addLayout(comboLayout)
+        if isinstance(layout, QFormLayout):
+            # narrower than the longest item if needed (the text is elided)
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(11)
+            layout.addRow(name, combo)
+            self.label = layout.labelForField(combo)
+        else:
+            comboLayout = QFormLayout()
+            comboLayout.setFormAlignment(Qt.AlignLeft)
+            self.label = QLabel(name)
+            self.label.setWordWrap(False)
+            comboLayout.addRow(combo, self.label)
+            layout.addLayout(comboLayout)
         if self.write_function is not None:
             combo.currentIndexChanged.connect(self.write_function)
         # combo.setFixedWidth(width)

@@ -5,9 +5,11 @@ import time
 import dask.array as da
 import numpy as np
 import pytest
+from skimage.transform import radon
 
 from tomopari._reconstruction_widget import Rec_modes, ReconstructionWidget, sinogram_batches
 from tomopari._tests.phantom import sinogram
+from tomopari.processors.functions_utils import shift_volume_one_axis_cv2
 
 
 @pytest.fixture
@@ -94,3 +96,26 @@ def test_dropdowns_start_at_the_requested_values(widget):
     assert widget.reconbox_advanced.text == "FBP GPU"
     assert widget.filterbox_advanced.text == "RAMP"
     assert widget.orderbox_advanced.text == "Vertical"
+
+
+def test_automatic_alignment_finds_the_axis_of_a_full_turn(widget, qapp):
+    """Projections moved by +4 px on the detector need a correction of -4 px."""
+    y, x = np.mgrid[:128, :128]
+    image = np.zeros((128, 128), np.float32)
+    # off-centre disks: a symmetric object is found even with wrong angles
+    for row, column, radius, value in ((35, 70, 10, 1.0), (70, 35, 16, 0.5), (90, 80, 6, 2.0)):
+        image[(y - row) ** 2 + (x - column) ** 2 <= radius**2] = value
+    angles = np.linspace(0, 360, 60, endpoint=False)
+    projections = radon(image, angles, circle=True).astype(np.float32)[..., None]  # (Q, theta, 1)
+    moved = shift_volume_one_axis_cv2(projections, 4, axis=0)
+    layer = widget.viewer.add_image(np.repeat(moved[..., 0].T[:, None, :], 2, axis=1), name="input")
+    widget.choose_layer_widget_basic.reset_choices()
+    widget.choose_layer_widget_basic.image.value = layer
+    widget.select_layer_basic()
+    widget.compression_basic.combo.setCurrentText("HIGH")  # 128 px, no resize
+    widget.reconbox_basic.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
+    widget.registerbox_basic.sbox.setChecked(True)
+
+    reconstruct(widget, qapp)
+
+    assert widget.alignbox_advanced.val == pytest.approx(-4, abs=0.5)

@@ -635,8 +635,6 @@ class ReconstructionWidget(QTabWidget):
             # Automatic centre-shift correction
             # -------------------------------------------------------------------------
             if self.registerbox_basic.val:
-                rotation_factor = 2 if self.is_half_rotation_basic.val else 1
-
                 sinos, shift_value = find_center_shift(
                     sinos,
                     resize_shape=size_compression,
@@ -645,7 +643,9 @@ class ReconstructionWidget(QTabWidget):
                     order_mode=self.orderbox_basic.val,
                     clip_to_circle=True,
                     device=device,
-                    rotation_factor=rotation_factor,
+                    # 0-360 degrees, as a full turn. With half rotation the search has no
+                    # reliable maximum, with either angle range.
+                    rotation_factor=2,
                 )
                 self._found_shift = shift_value
 
@@ -863,8 +863,6 @@ class ReconstructionWidget(QTabWidget):
             )
 
             if self.registerbox_advanced.val:
-                rotation_factor = 2 if self.is_half_rotation_advanced.val else 1
-
                 sinos, shift_value = find_center_shift(
                     sinos,
                     resize_shape=self.resizebox_advanced.val if self.reshapebox_advanced.val else None,
@@ -873,7 +871,9 @@ class ReconstructionWidget(QTabWidget):
                     order_mode=self.orderbox_advanced.val,
                     clip_to_circle=True,
                     device=device,
-                    rotation_factor=rotation_factor,
+                    # 0-360 degrees, as a full turn. With half rotation the search has no
+                    # reliable maximum, with either angle range.
+                    rotation_factor=2,
                 )
                 self._found_shift = shift_value
 

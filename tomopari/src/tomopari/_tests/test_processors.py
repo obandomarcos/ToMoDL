@@ -1,3 +1,5 @@
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -94,3 +96,20 @@ def test_preprocessing_of_a_slice_does_not_depend_on_the_batch(size):
     expected = np.concatenate([prepare(batch[:, :, z : z + 1]) for z in range(5)], axis=2)
 
     np.testing.assert_array_equal(prepare(batch), expected)
+
+
+def test_twist_workers_do_not_run_the_main_script(tmp_path):
+    """A napari script often has no ``__main__`` guard."""
+    script = tmp_path / "no_guard.py"
+    script.write_text(
+        "import sys\n"
+        f"sys.path.insert(0, {str(Path(__file__).parents[2])!r})\n"
+        "open(sys.argv[1], 'a').write('run\\n')\n"
+        "import numpy as np\n"
+        "from tomopari.processors import twist_batch\n"
+        "twist_batch.reconstruct_slices(np.ones((32, 20, 3), np.float32), np.linspace(0, 360, 20), True)\n"
+    )
+
+    subprocess.run([sys.executable, script, tmp_path / "runs.txt"], check=True, timeout=300)
+
+    assert (tmp_path / "runs.txt").read_text() == "run\n"

@@ -5,8 +5,10 @@ The slices are independent. Each worker process uses one math-library thread:
 left alone, one slice starts a thread per core and they slow each other down.
 """
 
+import contextlib
 import multiprocessing
 import os
+import sys
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
 
@@ -43,12 +45,35 @@ def reconstruct_slice(sinogram, angles, circle):
     return TwIST(sinogram, A, AT, 0.01, options, true_img=AT(sinogram))[0]
 
 
+@contextlib.contextmanager
+def _worker_start_conditions():
+    """One math-library thread, and no import of the main script, in new processes.
+
+    ``multiprocessing`` runs the main script again in every worker. A napari
+    script without an ``if __name__ == "__main__"`` guard would open a viewer
+    in each of them; the workers need nothing from it.
+    """
+    saved_environment = {name: os.environ.get(name) for name in _THREAD_VARIABLES}
+    main = sys.modules["__main__"]
+    saved_main = {name: main.__dict__[name] for name in ("__file__", "__spec__") if name in main.__dict__}
+    try:
+        os.environ.update({name: "1" for name in _THREAD_VARIABLES})
+        main.__dict__.pop("__file__", None)
+        main.__spec__ = None
+        yield
+    finally:
+        main.__dict__.update(saved_main)
+        for name, value in saved_environment.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def _map_in_processes(slices, angles, circle):
     """``reconstruct_slice`` for every slice in the worker processes."""
     global _pool
-    saved = {name: os.environ.get(name) for name in _THREAD_VARIABLES}
-    os.environ.update({name: "1" for name in _THREAD_VARIABLES})  # for processes started now
-    try:
+    with _worker_start_conditions():  # processes start while the work is submitted
         if _pool is None:
             # forkserver imports tomopari (torch, napari) once and forks the
             # workers from it, so they share that memory
@@ -58,12 +83,6 @@ def _map_in_processes(slices, angles, circle):
                 context.set_forkserver_preload([__name__])
             _pool = ProcessPoolExecutor(WORKERS, mp_context=context)
         results = _pool.map(reconstruct_slice, slices, [angles] * len(slices), [circle] * len(slices))
-    finally:
-        for name, value in saved.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
     return list(results)
 
 
@@ -76,7 +95,7 @@ def reconstruct_slices(sinograms, angles, circle):
         try:
             images = _map_in_processes(slices, angles, circle)
         except BrokenProcessPool:
-            # e.g. a script without an ``if __name__ == "__main__"`` guard
+            # e.g. a worker was killed for lack of memory
             print("TwIST worker processes could not start: reconstructing one slice at a time")
             _pool = None
     if images is None:

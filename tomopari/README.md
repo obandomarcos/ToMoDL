@@ -137,6 +137,15 @@ If the rotation axis is not correctly aligned during acquisition, enable **Autom
 
    A new layer will appear on top of the projections stack with the reconstructed volume.
 
+## ⚡ One-click installation
+
+Download one file and run it. It installs Python, PyTorch (CUDA or CPU, chosen from your NVIDIA driver), napari and tomopari into its own folder, then opens napari with the plugin. Later runs start straight away.
+
+- **Windows 10/11:** [tomopari_launcher.bat](https://raw.githubusercontent.com/obandomarcos/ToMoDL/main/tomopari/tomopari_launcher.bat), then double-click it.
+- **Linux:** [tomopari_launcher.sh](https://raw.githubusercontent.com/obandomarcos/ToMoDL/main/tomopari/tomopari_launcher.sh), then run `bash tomopari_launcher.sh`.
+
+Run it with `--reinstall` to rebuild the environment. A GPU needs the NVIDIA driver, which the launcher does not install. Inside a copy of this repository the launcher installs that copy; otherwise it downloads the `main` branch into `tomopari` in your home folder.
+
 ## 💻 Installation Guide (Command Line)
 
 Create and activate a dedicated Conda environment, then install napari and PyTorch:

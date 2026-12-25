@@ -95,7 +95,8 @@ def test_preprocessing_of_a_slice_does_not_depend_on_the_batch(size):
 
     expected = np.concatenate([prepare(batch[:, :, z : z + 1]) for z in range(5)], axis=2)
 
-    np.testing.assert_array_equal(prepare(batch), expected)
+    # OpenCV rounds the last bit differently for some image widths
+    np.testing.assert_allclose(prepare(batch), expected, rtol=0, atol=1e-6)
 
 
 def test_twist_workers_do_not_run_the_main_script(tmp_path):

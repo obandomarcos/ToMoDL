@@ -84,3 +84,13 @@ def test_batches_cover_the_slices_once(lazy):
 
     assert [(z.start, z.stop) for z, _ in batches] == [(1, 5), (5, 9), (9, 10)]
     np.testing.assert_array_equal(np.concatenate([data for _, data in batches], axis=2), stack[:, :, 1:10])
+
+
+def test_dropdowns_start_at_the_requested_values(widget):
+    assert widget.reconbox_basic.text == "FBP GPU"
+    assert widget.compression_basic.text == "LOW"
+    assert widget.smoothingbox_basic.text == "MEDIUM"
+    assert widget.orderbox_basic.text == "Vertical"
+    assert widget.reconbox_advanced.text == "FBP GPU"
+    assert widget.filterbox_advanced.text == "RAMP"
+    assert widget.orderbox_advanced.text == "Vertical"

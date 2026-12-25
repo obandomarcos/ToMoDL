@@ -175,7 +175,7 @@ class Combo_box:
         name : str
             Name of the combobox and label shown on the corresponding widget.
         initial : str
-            Initial value of the combox. The default is "_".
+            Value (userdata) of the choice shown at start; the first one if unknown.
         width : int
             Width of the combobox. The default is 150.
         choices : list(str) or Enum
@@ -192,7 +192,7 @@ class Combo_box:
         """
         self.name = name
         self.write_function = write_function
-        self.create_combo_box(name, choices, userdata, width, layout)
+        self.create_combo_box(name, initial, choices, userdata, width, layout)
         self.choices = choices
     def set_enabled(self, enabled):
         """Grey out the combo box and its label; the value is not changed."""
@@ -213,7 +213,7 @@ class Combo_box:
         _data = self.combo.currentData()
         return _data
 
-    def create_combo_box(self, name, choices, userdata, width, layout):
+    def create_combo_box(self, name, initial, choices, userdata, width, layout):
         combo = QComboBox()
         if type(choices) is list:
             choices_names = choices
@@ -228,6 +228,10 @@ class Combo_box:
                 combo.addItem(shown_text, userData=data)
             else:
                 combo.addItem(shown_text)
+
+        # before write_function is connected: the start value is not a change
+        if initial in userdata:
+            combo.setCurrentIndex(userdata.index(initial))
 
         # combo.setEditable(True)
         # combo.lineEdit().setAlignment(Qt.AlignCenter)

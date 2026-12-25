@@ -7,7 +7,9 @@ from skimage.filters import median
 from skimage.morphology import disk
 
 from tomopari._tests.phantom import CASES, GPU_MODES, reconstruct
-from tomopari.processors.OPTProcessor import Aclass, median_filter_disk
+from tomopari.processors import twist_batch
+from tomopari.processors.functions_utils import shift_volume_one_axis_cv2
+from tomopari.processors.OPTProcessor import Aclass, OPTProcessor, median_filter_disk
 from tomopari.processors.projector import CachedRadon
 
 REFERENCE = Path(__file__).with_name("reference.npz")
@@ -65,3 +67,30 @@ def test_data_consistency_angles_follow_the_rotation(half_rotation, last_angle):
     }
 
     assert Aclass(options).angles[-1] == pytest.approx(last_angle)
+
+
+def test_twist_in_processes_matches_one_slice_at_a_time():
+    angles = np.linspace(0, 360, 20, endpoint=False)
+    rng = np.random.default_rng(0)
+    sinograms = rng.random((32, 20, 3)).astype(np.float32)
+
+    volume = twist_batch.reconstruct_slices(sinograms, angles, True)
+
+    for z in range(3):
+        np.testing.assert_array_equal(volume[..., z], twist_batch.reconstruct_slice(sinograms[..., z], angles, True))
+
+
+@pytest.mark.parametrize("size", [64, 256])
+def test_preprocessing_of_a_slice_does_not_depend_on_the_batch(size):
+    """The widget resizes and shifts whole batches; TwIST used to take one slice."""
+    processor = OPTProcessor()
+    processor.resize_val = size
+    batch = np.random.default_rng(0).random((20, 128, 5)).astype(np.float32)  # (theta, Q, Z)
+
+    def prepare(data):
+        resized = processor.resize_batch(data).transpose(1, 0, 2)
+        return shift_volume_one_axis_cv2(resized, 3.5, axis=0)
+
+    expected = np.concatenate([prepare(batch[:, :, z : z + 1]) for z in range(5)], axis=2)
+
+    np.testing.assert_array_equal(prepare(batch), expected)

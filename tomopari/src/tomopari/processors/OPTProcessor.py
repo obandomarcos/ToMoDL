@@ -32,14 +32,13 @@ from skimage.transform import resize as resize_skimage
 torch._dynamo.config.suppress_errors = True
 torch._dynamo.config.capture_scalar_outputs = True
 
-from skimage.transform import radon as radon_scikit
 from skimage.transform import iradon as iradon_scikit
 from skimage.filters import median
 from skimage.transform import resize as resize_skimage
 from skimage.morphology import disk
 from .unet import AttU_Net
 
-from .alternating import TwIST, TVdenoise, TVnorm
+from .twist_batch import reconstruct_slices
 import numpy as np
 import os
 
@@ -926,28 +925,7 @@ class OPTProcessor:
             self.iradon_function = self._deep_iradon(sinogram, "resnet", dev)
 
         elif self.rec_process == Rec_Modes.TWIST_CPU.value:
-
-            Psi = lambda x, th: TVdenoise(x, 2 / th, 3)
-            #  set the penalty function, to compute the objective
-            Phi = lambda x: TVnorm(x)
-
-            twist_dictionary = {
-                "LAMBDA": 1e-4,
-                "TOLERANCEA": 1e-4,
-                "STOPCRITERION": 1,
-                "VERBOSE": 1,
-                "INITIALIZATION": 0,
-                "MAXITERA": 10000,
-                "GPU": 0,
-                "PSI": Psi,
-                "PHI": Phi,
-            }
-
-            A = lambda x: radon_scikit(x, self.angles, circle=self.clip_to_circle)
-            AT = lambda sino: iradon_scikit(sino, self.angles, circle=self.clip_to_circle)
-            self.iradon_function = lambda sino: TwIST(
-                sino[..., 0], A, AT, 0.01, twist_dictionary, true_img=AT(sino[..., 0])
-            )[0][..., None]
+            self.iradon_function = lambda sino: reconstruct_slices(sino, self.angles, self.clip_to_circle)
 
         elif self.rec_process in (Rec_Modes.UNET_GPU.value, Rec_Modes.UNET_CPU.value):
             dev = device if self.rec_process == Rec_Modes.UNET_GPU.value else torch.device("cpu")

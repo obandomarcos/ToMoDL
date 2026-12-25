@@ -29,6 +29,7 @@ Created:
 
 # %%
 from .processors.OPTProcessor import OPTProcessor
+from .processors.twist_batch import WORKERS as TWIST_WORKERS
 from .processors.functions_utils import *
 from .widget_settings import Settings, Combo_box
 from ._ui_helpers import (
@@ -667,7 +668,9 @@ class ReconstructionWidget(QTabWidget):
                 Rec_modes.TOMODL_GPU.value,
             }
 
-            if self.reconbox_basic.val in gpu_modes:
+            if self.reconbox_basic.current_data == Rec_modes.TWIST_CPU.value:
+                batch_size = TWIST_WORKERS  # one process per slice
+            elif self.reconbox_basic.val in gpu_modes:
                 if size_compression <= 128:
                     batch_size = 32
                 elif size_compression <= 256:
@@ -903,7 +906,9 @@ class ReconstructionWidget(QTabWidget):
                 Rec_modes.TOMODL_GPU.value,
             }
 
-            if self.reconbox_advanced.val in gpu_modes:
+            if self.reconbox_advanced.current_data == Rec_modes.TWIST_CPU.value:
+                batch_size = TWIST_WORKERS  # one process per slice
+            elif self.reconbox_advanced.val in gpu_modes:
                 batch_size = max(1, int(self.batch_size_advanced.val))
             else:
                 batch_size = 1

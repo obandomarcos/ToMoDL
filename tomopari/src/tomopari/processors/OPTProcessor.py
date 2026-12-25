@@ -273,7 +273,9 @@ class Aclass:
         self.use_torch_radon = kw_dictionary["use_torch_radon"]
         self.device = kw_dictionary["device"]
         self.use_scikit = kw_dictionary["use_scikit"]
-        self.angles = np.linspace(0, 2 * np.pi, self.number_projections, endpoint=True)
+        # half or full turn, like the measured projections
+        angle_range = np.pi if kw_dictionary["is_half_rotation"] else 2 * np.pi
+        self.angles = np.linspace(0, angle_range, self.number_projections, endpoint=True)
         self.iter_conjugate = kw_dictionary["iter_conjugate"]
         if self.use_torch_radon == True:
             self.radon = CachedRadon(thetas=self.angles, circle=True, device=self.device, filter_name=None)

@@ -9,7 +9,7 @@ from skimage.transform import radon
 
 from tomopari._reconstruction_widget import Rec_modes, ReconstructionWidget, sinogram_batches
 from tomopari._tests.phantom import sinogram
-from tomopari.processors.functions_utils import shift_volume_one_axis_cv2
+from tomopari.processors.functions_utils import pad_and_shift_detector, shift_volume_one_axis_cv2, to_absorbance
 
 
 @pytest.fixture
@@ -146,3 +146,49 @@ def test_automatic_shift_is_in_pixels_of_the_resized_detector(widget, qapp):
     reconstruct(widget, qapp, "advanced")
 
     assert widget.alignbox_advanced.val == pytest.approx(-8 * np.ceil(64 * np.sqrt(2)) / 128, abs=0.5)
+
+
+@pytest.mark.parametrize("detector_axis", [0, 1])
+def test_padded_shift_keeps_every_measured_pixel(detector_axis):
+    batch = np.random.default_rng(0).random((20, 30, 3)).astype(np.float32)
+    batch = np.moveaxis(batch, 1, detector_axis) if detector_axis == 0 else batch
+
+    shifted = pad_and_shift_detector(batch, 4.0, detector_axis)
+
+    assert shifted.shape[detector_axis] == batch.shape[detector_axis] + 8
+    # a whole-pixel shift moves the data by 4 inside a detector that is 4 wider on each side
+    inside = np.take(shifted, np.arange(8, 8 + batch.shape[detector_axis]), axis=detector_axis)
+    np.testing.assert_allclose(inside, batch, atol=1e-6)
+
+
+def test_absorbance_is_zero_at_the_flat_field_and_grows_as_light_is_lost():
+    intensity = np.array([100.0, 50.0, 10.0, 120.0], np.float32)
+
+    absorbance = to_absorbance(intensity, 100.0)
+
+    np.testing.assert_allclose(absorbance, [0, np.log(2), np.log(10), 0], atol=1e-6)
+
+
+def test_keep_object_widens_the_field_of_view(widget, qapp):
+    widget.reconbox_advanced.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
+    add_input(widget, "advanced")
+    widget.manualalignbox_advanced.sbox.setChecked(True)
+    widget.alignbox_advanced.val = 16
+    widget.keep_object_advanced.sbox.setChecked(True)
+
+    output = reconstruct(widget, qapp, "advanced")
+
+    assert output.shape == (2, 128, 128)
+    # 128 detector pixels plus 16 on each side are shown in 128 pixels
+    assert widget.viewer.layers["advanced_input"].scale[1] == pytest.approx(160 / 128)
+
+
+def test_absorbance_option_reconstructs(widget, qapp):
+    widget.reconbox_advanced.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
+    layer = add_input(widget, "advanced", slices=40)  # the flat field needs rows
+    layer.data = layer.data + 1.0
+    widget.absorbance_advanced.sbox.setChecked(True)
+
+    output = reconstruct(widget, qapp, "advanced")
+
+    assert output.dtype == np.uint16 and output.max() > output.min()

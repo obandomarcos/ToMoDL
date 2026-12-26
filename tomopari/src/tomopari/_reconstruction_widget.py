@@ -28,7 +28,7 @@ Created:
 """
 
 # %%
-from .processors.OPTProcessor import OPTProcessor
+from .processors.OPTProcessor import OPTProcessor, CPU_THREADS
 from .processors.twist_batch import WORKERS as TWIST_WORKERS
 from .processors.functions_utils import *
 from .widget_settings import Settings, Combo_box
@@ -90,6 +90,18 @@ def sinogram_batches(sinos, start, stop, batch_size):
             batch = block[:, :, offset : offset + batch_size]
             first = block_start + offset
             yield slice(first, first + batch.shape[2]), batch
+
+
+def to_uint16(volume, low, high, chunk=64):
+    """Scale a (Z, Y, X) float volume from [low, high] to [0, 65535], a few slices at a time.
+
+    The result is the same as ``((volume - low) / (high - low) * 65535).astype(uint16)``
+    but without the temporary copies of the whole volume.
+    """
+    output = np.empty(volume.shape, dtype=np.uint16)
+    for first in range(0, volume.shape[0], chunk):
+        output[first : first + chunk] = (volume[first : first + chunk] - low) / (high - low) * 65535
+    return output
 
 
 class Rec_modes(Enum):
@@ -387,6 +399,18 @@ class ReconstructionWidget(QTabWidget):
         self.flat_correction_advanced = Settings(
             "Flat-field correction", dtype=bool, initial=False, layout=form, write_function=write
         )
+        self.keep_object_advanced = Settings(
+            "Keep object when shifting", dtype=bool, initial=False, layout=form, write_function=write
+        )
+        self.keep_object_advanced.sbox.setToolTip(
+            "Widen the detector by the shift instead of cutting off one side (needs Resize volume)"
+        )
+        self.absorbance_advanced = Settings(
+            "Absorbance (-log)", dtype=bool, initial=False, layout=form, write_function=write
+        )
+        self.absorbance_advanced.sbox.setToolTip(
+            "Bright-field data: reconstruct -log(intensity / flat field). Leave off for fluorescence"
+        )
 
         # --- slices and output -------------------------------------------
         output_card = make_card("4  Slices and output", layout)
@@ -431,6 +455,7 @@ class ReconstructionWidget(QTabWidget):
             self.reshapebox_advanced.sbox.toggled,
             self.registerbox_advanced.sbox.toggled,
             self.manualalignbox_advanced.sbox.toggled,
+            self.flat_correction_advanced.sbox.toggled,
             self.radio_group_advanced.buttonToggled,
         ):
             signal.connect(self.update_enabled_advanced)
@@ -459,6 +484,10 @@ class ReconstructionWidget(QTabWidget):
             self.manualalignbox_advanced.val and not self.registerbox_advanced.val
         )
         self.slices_advanced.set_enabled(not self.fullvolume_advanced_mode.isChecked())
+        self.keep_object_advanced.set_enabled(
+            self.reshapebox_advanced.val and (self.registerbox_advanced.val or self.manualalignbox_advanced.val)
+        )
+        self.absorbance_advanced.set_enabled(not self.flat_correction_advanced.val)  # it takes the logarithm too
 
     def show_image(self, image_values, fullname, min_value=0, max_value=65535, **kwargs):
 
@@ -563,9 +592,17 @@ class ReconstructionWidget(QTabWidget):
         worker.returned.connect(show_result)
         worker.errored.connect(lambda error: status.setText(f"\u2717 {type(error).__name__}: {error}"))
         worker.finished.connect(lambda: set_running(False))
+        worker.finished.connect(lambda: self._release_processor(mode))
         set_running(True)
         status.setText("Running\u2026")
         worker.start()
+
+    def _release_processor(self, mode):
+        """Free the GPU memory the processor kept for the batches of the run."""
+        processor = getattr(self, f"h_{mode}", None)
+        if processor is not None:
+            processor.release()
+            torch.cuda.empty_cache()
 
     def stack_reconstruction_basic(self):
         """Run full-volume or single-slice reconstruction in Basic Mode.
@@ -618,19 +655,7 @@ class ReconstructionWidget(QTabWidget):
                 size_compression = Compression_modes[self.compression_basic.text].value
             else:
                 size_compression = original_size
-            # optVolume = np.empty(
-            #     (
-            #         size_compression,
-            #         size_compression,
-            #         self.h_basic.Z,
-            #     ),
-            #     dtype=np.float32,
-            # )
-            optVolume = da.empty(
-                (size_compression, size_compression, self.h_basic.Z),
-                dtype=np.float32,
-                chunks=(size_compression, size_compression, 32),
-            )
+            optVolume = np.empty((self.h_basic.Z, size_compression, size_compression), dtype=np.float32)
             # -------------------------------------------------------------------------
             # Automatic centre-shift correction
             # -------------------------------------------------------------------------
@@ -673,8 +698,12 @@ class ReconstructionWidget(QTabWidget):
                     batch_size = 16
                 elif size_compression <= 512:
                     batch_size = 8
+                elif size_compression > 1024 and self.reconbox_basic.val == Rec_modes.TOMODL_GPU.value:
+                    batch_size = 1  # the network's activations of 4 such slices need more than 12 GB
                 else:
                     batch_size = 4
+            elif self.reconbox_basic.val == Rec_modes.FBP_CPU.value:
+                batch_size = CPU_THREADS  # one thread per slice
             else:
                 batch_size = 1
 
@@ -732,7 +761,7 @@ class ReconstructionWidget(QTabWidget):
                 reconstructed_batch = self.h_basic.reconstruct(stack)
                 self.global_min = min(self.global_min, reconstructed_batch.min())
                 self.global_max = max(self.global_max, reconstructed_batch.max())
-                optVolume[:, :, zidx] = reconstructed_batch
+                optVolume[zidx] = np.moveaxis(reconstructed_batch, -1, 0)
 
                 # Update progress using the actual end of the current batch.
                 self.bar_thread_basic.value = zidx.stop
@@ -742,11 +771,6 @@ class ReconstructionWidget(QTabWidget):
 
             print("\nComputation time total: {:.3f} s".format(total_time.total_seconds()))
 
-            # -------------------------------------------------------------------------
-            # Convert layout:
-            #     (height, width, Z) -> (Z, height, width)
-            # -------------------------------------------------------------------------
-            optVolume = np.moveaxis(optVolume, -1, 0)
             # -------------------------------------------------------------------------
             # Update image scale after compression
             # -------------------------------------------------------------------------
@@ -775,10 +799,8 @@ class ReconstructionWidget(QTabWidget):
             # -------------------------------------------------------------------------
             # Convert reconstructed data to uint16
             # -------------------------------------------------------------------------
-            # print("min and max values of the reconstruction:", optVolume.min().compute(), optVolume.max().compute())
-            print("min and max values of the reconstruction:", optVolume.min(), optVolume.max())
-            optVolume = (optVolume - self.global_min) / (self.global_max - self.global_min) * 65535
-            optVolume = optVolume.astype(np.uint16, copy=False)
+            print("min and max values of the reconstruction:", self.global_min, self.global_max)
+            optVolume = to_uint16(optVolume, self.global_min, self.global_max)
             self.global_min, self.global_max = 0, 65535
             print("reconstruction shape:", optVolume.shape)
             # convert to dask array
@@ -848,23 +870,15 @@ class ReconstructionWidget(QTabWidget):
                 reconstruction_size = self.resizebox_advanced.val
             else:
                 reconstruction_size = original_size
-            optVolume = da.empty(
-                (
-                    reconstruction_size,
-                    reconstruction_size,
-                    self.h_advanced.Z,
-                ),
-                dtype=np.float32,
-                chunks=(reconstruction_size, reconstruction_size, 32),
-            )
+
+            detector_size = None
+            if self.reshapebox_advanced.val:
+                # the detector size resize_batch will produce
+                detector_size = self.resizebox_advanced.val
+                if not self.clipcirclebox_advanced.val:
+                    detector_size = int(np.ceil(detector_size * np.sqrt(2.0)))
 
             if self.registerbox_advanced.val:
-                detector_size = None
-                if self.reshapebox_advanced.val:
-                    # the detector size resize_batch will produce
-                    detector_size = self.resizebox_advanced.val
-                    if not self.clipcirclebox_advanced.val:
-                        detector_size = int(np.ceil(detector_size * np.sqrt(2.0)))
                 sinos, shift_value = find_center_shift(
                     sinos,
                     resize_shape=detector_size,
@@ -877,6 +891,19 @@ class ReconstructionWidget(QTabWidget):
 
             elif self.manualalignbox_advanced.val:
                 shift_value = self.alignbox_advanced.val
+
+            # With "Keep object when shifting" the detector is widened before it is resized,
+            # so the shift is converted to pixels of the original detector.
+            keep_object = (
+                self.keep_object_advanced.val
+                and self.reshapebox_advanced.val
+                and (self.registerbox_advanced.val or self.manualalignbox_advanced.val)
+            )
+            detector_axis = 1 if self.orderbox_advanced.val == 0 else 0
+            field_size = original_size
+            if keep_object:
+                shift_original = shift_value * original_size / detector_size
+                field_size = original_size + 2 * int(np.ceil(abs(shift_original)))
 
             # -----------------------------------------------------------------------
             # Determine the slices to reconstruct
@@ -896,6 +923,11 @@ class ReconstructionWidget(QTabWidget):
                 slice_start = 0
                 slice_stop = self.h_advanced.Z
 
+            if slice_start >= self.h_advanced.Z:
+                raise ValueError(f"Slice # {slice_start} is outside the stack of {self.h_advanced.Z} slices")
+            # only the slices that are reconstructed take memory
+            optVolume = np.empty((slice_stop - slice_start, reconstruction_size, reconstruction_size), dtype=np.float32)
+
             # -------------------------------------------------------------------------
             # Determine batch size
             # -------------------------------------------------------------------------
@@ -908,6 +940,12 @@ class ReconstructionWidget(QTabWidget):
                 batch_size = TWIST_WORKERS  # one process per slice
             elif self.reconbox_advanced.val in gpu_modes:
                 batch_size = max(1, int(self.batch_size_advanced.val))
+                if self.reconbox_advanced.val == Rec_modes.TOMODL_GPU.value:
+                    # the activations of the network need about 1.5 kB per pixel and slice
+                    limit = 8 if reconstruction_size <= 512 else 4 if reconstruction_size <= 1024 else 1
+                    batch_size = min(batch_size, limit)
+            elif self.reconbox_advanced.val == Rec_modes.FBP_CPU.value:
+                batch_size = CPU_THREADS  # one thread per slice
             else:
                 batch_size = 1
 
@@ -943,6 +981,11 @@ class ReconstructionWidget(QTabWidget):
 
                 source = source.astype(np.float32, copy=False)
 
+                if self.absorbance_advanced.val and not self.flat_correction_advanced.val:
+                    source = to_absorbance(source, getattr(self, "flat_field_advanced", np.nan))
+                if keep_object:
+                    source = pad_and_shift_detector(source, shift_original, detector_axis)
+
                 # -------------------------------------------------------------
                 # 3. Resize only the current batch
                 #
@@ -962,7 +1005,7 @@ class ReconstructionWidget(QTabWidget):
                 # -------------------------------------------------------------
                 source_t = source.transpose((1, 0, 2)) if self.orderbox_advanced.val == 0 else source
 
-                if self.manualalignbox_advanced.val or self.registerbox_advanced.val:
+                if (self.manualalignbox_advanced.val or self.registerbox_advanced.val) and not keep_object:
                     source_t = shift_volume_one_axis_cv2(
                         source_t,
                         shift_value,
@@ -981,7 +1024,7 @@ class ReconstructionWidget(QTabWidget):
                 reconstructed_batch = self.h_advanced.reconstruct(stack)
                 self.global_min = min(self.global_min, reconstructed_batch.min())
                 self.global_max = max(self.global_max, reconstructed_batch.max())
-                optVolume[:, :, zidx] = reconstructed_batch
+                optVolume[zidx.start - slice_start : zidx.stop - slice_start] = np.moveaxis(reconstructed_batch, -1, 0)
 
                 # -------------------------------------------------------------
                 # 6. Update progress
@@ -992,8 +1035,7 @@ class ReconstructionWidget(QTabWidget):
             print("Computation time total: {} s".format(round(time() - time_in, 3)))
 
             self.bar_thread_advanced.value = 0
-            self.bar_thread_advanced.run()  # (Q, Q, Z)
-            optVolume = da.moveaxis(optVolume, -1, 0)  # (Q, Q, Z) -> (Z, Q, Q)
+            self.bar_thread_advanced.run()
 
             if self.reshapebox_advanced.val:
                 if (
@@ -1006,13 +1048,13 @@ class ReconstructionWidget(QTabWidget):
                     # ]
                     self.scale_image_advanced = [
                         self.scale_image_advanced[0],
-                        self.scale_image_advanced[1] * original_size / self.resizebox_advanced.val,
-                        self.scale_image_advanced[2] * original_size / self.resizebox_advanced.val,
+                        self.scale_image_advanced[1] * field_size / self.resizebox_advanced.val,
+                        self.scale_image_advanced[2] * field_size / self.resizebox_advanced.val,
                     ]
                 else:
                     self.scale_image_advanced = [
-                        self.scale_image_advanced[0] * original_size / self.resizebox_advanced.val,
-                        self.scale_image_advanced[1] * original_size / self.resizebox_advanced.val,
+                        self.scale_image_advanced[0] * field_size / self.resizebox_advanced.val,
+                        self.scale_image_advanced[1] * field_size / self.resizebox_advanced.val,
                     ]
             else:
                 if self.one_slice_advanced_mode.isChecked() and self.input_type == "3D":
@@ -1025,8 +1067,7 @@ class ReconstructionWidget(QTabWidget):
             # convert to uint16
             if self.output_conversion_advanced.val == True:
                 print("min: ", self.global_min, "max: ", self.global_max)
-                optVolume = (optVolume - self.global_min) / (self.global_max - self.global_min) * 65535
-                optVolume = optVolume.astype(np.uint16, copy=False)
+                optVolume = to_uint16(optVolume, self.global_min, self.global_max)
                 self.global_min, self.global_max = 0, 65535
                 print("done converting to uint16")
             if self.invert_color_advanced.val:
@@ -1034,7 +1075,7 @@ class ReconstructionWidget(QTabWidget):
 
             if self.one_slice_advanced_mode.isChecked() and self.input_type == "3D":
                 # print("scale image advanced: ", self.scale_image_advanced)
-                return optVolume[self.slices_advanced.val]
+                return optVolume[0]
             elif self.fullvolume_advanced_mode.isChecked() and self.input_type == "3D":
                 return optVolume
             elif self.multiple_slices_advanced.isChecked() and self.input_type == "3D":

@@ -41,6 +41,7 @@ from .unet import AttU_Net
 from .twist_batch import reconstruct_slices
 import numpy as np
 import os
+from concurrent.futures import ThreadPoolExecutor
 
 # import cv2
 from enum import Enum
@@ -63,6 +64,9 @@ except:
     use_tomopy = False
     use_scikit = True
 
+
+# Slices that the CPU filtered backprojection reconstructs at the same time
+CPU_THREADS = min(8, os.cpu_count() or 1)
 
 # Modify for multi-gpu
 device = torch.device("cuda" if use_torch_radon == True else "cpu")
@@ -538,6 +542,7 @@ class OPTProcessor:
         self.iradon_functor = None
         self.invert_color = False
         self.iterations = 6
+        self._kept = {}  # reconstruction functions that outlive one batch, see _keep
         self.set_reconstruction_process()
 
     def set_reconstruction_process(self):
@@ -751,6 +756,24 @@ class OPTProcessor:
     #         copy=False,
     #     )
 
+    def _keep(self, key, build):
+        """Return the object that ``build`` makes, built once per ``key``.
+
+        Loading the weights and making the rotation grids costs more than the
+        reconstruction of a small batch, and the widget calls ``reconstruct``
+        once per batch. A new key drops what was kept before.
+        """
+        if key not in self._kept:
+            self.release()
+            self._kept[key] = build()
+        return self._kept[key]
+
+    def release(self):
+        """Free what ``reconstruct`` keeps between batches (rotation grids, weights)."""
+        self._kept = {}
+        self.iradon_functor = None
+        self.iradon_function = None
+
     def _checkpoint_name(self, denoiser_method, detector_size, on_cpu):
         """Weights file matching the denoiser and the detector size."""
         if denoiser_method == "U-Net":
@@ -818,7 +841,7 @@ class OPTProcessor:
                 torch.tensor([original_lam * (sinogram.shape[0] / 512)], requires_grad=False, device=dev)
             )
 
-        radon24 = radon_thrad(
+        radon24 = CachedRadon(
             self.angles_torch, circle=self.clip_to_circle, ratio_circle=1, filter_name=None, device=dev
         )
 
@@ -837,7 +860,6 @@ class OPTProcessor:
 
                 reconstruction = normalize_images_zscore(reconstruction)
                 output = model(reconstruction)["dc" + str(self.tomodl_dictionary["K_iterations"])].cpu()
-                model.AtA.radon.clear_cache()
                 output = normalize_images_zscore(output)
                 output = output * std_reconstruction.unsqueeze(1).unsqueeze(1) + mean_reconstruction.unsqueeze(
                     1
@@ -846,6 +868,18 @@ class OPTProcessor:
                 return np.asarray(output.numpy()).transpose(1, 2, 3, 0)[0]
 
         return _iradon
+
+    def _deep_iradon_kept(self, sinogram, denoiser_method, dev):
+        """``_deep_iradon``, built once while the settings stay the same."""
+        key = (
+            denoiser_method,
+            dev.type,
+            self.iterations,
+            sinogram.shape[:2],
+            self.is_half_rotation,
+            self.clip_to_circle,
+        )
+        return self._keep(key, lambda: self._deep_iradon(sinogram, denoiser_method, dev))
 
     def reconstruct(self, sinogram: np.ndarray):
         """Reconstruct a sinogram using the selected method.
@@ -886,12 +920,17 @@ class OPTProcessor:
                 self.angles_torch = None
 
         if self.rec_process == Rec_Modes.FBP_GPU.value:
-            self.iradon_functor = radon_thrad(
-                thetas=self.angles_torch,
-                circle=self.clip_to_circle,
-                ratio_circle=self.ratio_circle,
-                filter_name=None if self.use_filter == False else self.filter_FBP,
-                device=device,
+            filter_name = None if self.use_filter == False else self.filter_FBP
+            key = ("fbp", self.theta, self.is_half_rotation, self.clip_to_circle, self.ratio_circle, filter_name)
+            self.iradon_functor = self._keep(
+                key,
+                lambda: CachedRadon(
+                    thetas=self.angles_torch,
+                    circle=self.clip_to_circle,
+                    ratio_circle=self.ratio_circle,
+                    filter_name=filter_name,
+                    device=device,
+                ),
             )
 
             # sino have shape (Q, theta, Z) => (Z, 1, Q, theta)
@@ -913,23 +952,31 @@ class OPTProcessor:
             self.iradon_function = _iradon
 
         elif self.rec_process == Rec_Modes.FBP_CPU.value:
-            self.iradon_function = lambda sino: iradon_scikit(
-                sino[..., 0],
-                self.angles,
-                circle=self.clip_to_circle,
-                filter_name=None if self.use_filter == False else self.filter_FBP,
-            )[..., None]
+            def _iradon(sino):
+                # scikit-image works on one image; its slices are independent
+                def one_slice(z):
+                    return iradon_scikit(
+                        sino[..., z],
+                        self.angles,
+                        circle=self.clip_to_circle,
+                        filter_name=None if self.use_filter == False else self.filter_FBP,
+                    )
+
+                with ThreadPoolExecutor(CPU_THREADS) as pool:
+                    return np.stack(list(pool.map(one_slice, range(sino.shape[2]))), axis=-1)
+
+            self.iradon_function = _iradon
 
         elif self.rec_process in (Rec_Modes.TOMODL_GPU.value, Rec_Modes.TOMODL_CPU.value):
             dev = device if self.rec_process == Rec_Modes.TOMODL_GPU.value else torch.device("cpu")
-            self.iradon_function = self._deep_iradon(sinogram, "resnet", dev)
+            self.iradon_function = self._deep_iradon_kept(sinogram, "resnet", dev)
 
         elif self.rec_process == Rec_Modes.TWIST_CPU.value:
             self.iradon_function = lambda sino: reconstruct_slices(sino, self.angles, self.clip_to_circle)
 
         elif self.rec_process in (Rec_Modes.UNET_GPU.value, Rec_Modes.UNET_CPU.value):
             dev = device if self.rec_process == Rec_Modes.UNET_GPU.value else torch.device("cpu")
-            self.iradon_function = self._deep_iradon(sinogram, "U-Net", dev)
+            self.iradon_function = self._deep_iradon_kept(sinogram, "U-Net", dev)
 
         reconstruction = self.iradon_function(sinogram)
 

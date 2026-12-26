@@ -310,3 +310,42 @@ def _shift_2d_vertical(
         flags=interpolation,
         borderMode=cv2.BORDER_REPLICATE,
     )
+
+
+def pad_and_shift_detector(source: np.ndarray, shift_value: float, detector_axis: int) -> np.ndarray:
+    """Shift the detector axis of a 3D batch without cutting anything off.
+
+    ``shift_volume_one_axis_cv2`` slides the sinogram and repeats the border, so
+    the data that leaves the detector on one side is lost and the other side is
+    filled with copies of the last pixel. Here the border is repeated first, by
+    ``ceil(abs(shift_value))`` pixels on both sides, and the shifted array keeps
+    that width: the rotation axis ends up in the middle of the wider detector and
+    every measured pixel is still there.
+
+    Args:
+        source: batch with the detector on ``detector_axis`` (0 or 1).
+        shift_value: pixels of this detector; positive moves toward larger indices.
+        detector_axis: 0 for (detector, theta, Z), 1 for (theta, detector, Z).
+
+    Returns:
+        float32 array, ``2 * ceil(abs(shift_value))`` pixels wider on ``detector_axis``.
+    """
+    pad = int(np.ceil(abs(shift_value)))
+    widths = [(0, 0)] * 3
+    widths[detector_axis] = (pad, pad)
+    padded = np.pad(source, widths, mode="edge")
+    return np.ascontiguousarray(shift_volume_one_axis_cv2(padded, shift_value, axis=detector_axis), dtype=np.float32)
+
+
+def to_absorbance(source: np.ndarray, flat_field: float) -> np.ndarray:
+    """Line integrals of a transmission image: ``-log(I / flat_field)``.
+
+    Filtered backprojection assumes the projections are sums of the object's
+    density along the rays. A bright-field image is the exponential of that sum.
+    Pixels at or above the flat field give zero, and the logarithm is capped for
+    dark pixels so that a dead pixel cannot dominate.
+    """
+    if not np.isfinite(flat_field) or flat_field <= 0:  # the estimate fails on stacks of few rows
+        flat_field = np.percentile(source, 99)
+    ratio = np.clip(source / flat_field, 1e-3, 1.0)
+    return -np.log(ratio, dtype=np.float32)

@@ -39,41 +39,51 @@ class CachedRadon(Radon):
             self.__dict__.pop(name, None)
 
     def _forward_grids(self, size):
-        if getattr(self, "_forward_size", None) != size:
-            cos_angles, sin_angles = self.thetas.cos(), self.thetas.sin()
-            self._forward_cache = [
-                F.affine_grid(
-                    torch.tensor([[cos_al, sin_al, 0], [-sin_al, cos_al, 0]], dtype=torch.float32)
-                    .unsqueeze(0)
-                    .to(self.device),
-                    torch.Size([1, 1, size, size]),
-                    align_corners=True,
-                )
-                for cos_al, sin_al in zip(cos_angles, sin_angles)
-            ]
-            self._forward_size = size
-        return self._forward_cache
+        """One grid per angle: kept in memory when they fit, else made one at a time."""
+        if self._fits_in_cache(size) or getattr(self, "_forward_size", None) == size:
+            if getattr(self, "_forward_size", None) != size:
+                self._forward_cache = list(self._make_forward_grids(size))
+                self._forward_size = size
+            return self._forward_cache
+        return self._make_forward_grids(size)
+
+    def _make_forward_grids(self, size):
+        for cos_al, sin_al in zip(self.thetas.cos(), self.thetas.sin()):
+            theta = torch.tensor([[cos_al, sin_al, 0], [-sin_al, cos_al, 0]], dtype=torch.float32)
+            yield F.affine_grid(theta.unsqueeze(0).to(self.device), torch.Size([1, 1, size, size]), align_corners=True)
 
     def _backward_grids(self, det_count):
-        if getattr(self, "_backward_size", None) != det_count:
-            cos_angles, sin_angles = self.thetas.cos(), self.thetas.sin()
-            grid_y, grid_x = torch.meshgrid(
-                torch.linspace(-1, 1, det_count), torch.linspace(-1, 1, det_count), indexing="ij"
-            )
-            self._outside_circle = ~((grid_x**2 + grid_y**2) <= self.ratio_circle**2).to(self.device)
-            self._backward_cache = []
-            for cos_al, sin_al, y_column in zip(cos_angles, sin_angles, torch.linspace(-1, 1, self.n_angles)):
-                tgrid = (grid_x * cos_al - grid_y * sin_al).unsqueeze(0).unsqueeze(-1)
-                grid = torch.cat((torch.ones_like(tgrid) * y_column, tgrid), dim=-1)
-                self._backward_cache.append(grid.to(self.device))
-            self._backward_size = det_count
-        return self._backward_cache
+        if self._fits_in_cache(det_count) or getattr(self, "_backward_size", None) == det_count:
+            if getattr(self, "_backward_size", None) != det_count:
+                self._backward_cache = list(self._make_backward_grids(det_count))
+                self._backward_size = det_count
+            return self._backward_cache
+        return self._make_backward_grids(det_count)
+
+    def _make_backward_grids(self, det_count):
+        """Sampling grids of the backprojection, computed on the device.
+
+        The products and the difference are separate operations of float32
+        numbers, so the grids are the same as when they are computed on the CPU.
+        """
+        grid_y, grid_x = torch.meshgrid(
+            torch.linspace(-1, 1, det_count), torch.linspace(-1, 1, det_count), indexing="ij"
+        )
+        self._outside_circle = ~((grid_x**2 + grid_y**2) <= self.ratio_circle**2).to(self.device)
+        grid_x, grid_y = grid_x.to(self.device), grid_y.to(self.device)
+        for cos_al, sin_al, y_column in zip(
+            self.thetas.cos().flatten().tolist(),
+            self.thetas.sin().flatten().tolist(),
+            torch.linspace(-1, 1, self.n_angles).tolist(),
+        ):
+            tgrid = (grid_x * cos_al - grid_y * sin_al).unsqueeze(0).unsqueeze(-1)
+            yield torch.cat((torch.ones_like(tgrid) * y_column, tgrid), dim=-1)
 
     @torch.no_grad()
     def forward(self, image):
         """Radon transform of (B, 1, H, H) images -> (B, 1, H, angles)."""
         batch_size, _, size, _ = image.shape
-        if not self.circle or (getattr(self, "_forward_size", None) != size and not self._fits_in_cache(size)):
+        if not self.circle:
             return super().forward(image)
 
         rotated = [
@@ -86,9 +96,6 @@ class CachedRadon(Radon):
     def filter_backprojection(self, sinogram):
         """(Filtered) backprojection of (B, 1, D, angles) sinograms."""
         batch_size, _, det_count, _ = sinogram.shape
-        if getattr(self, "_backward_size", None) != det_count and not self._fits_in_cache(det_count):
-            return super().filter_backprojection(sinogram)
-
         if self.filter_name is not None:
             padded_size = max(64, int(2 ** (2 * torch.tensor(det_count)).float().log2().ceil()))
             fourier = fourier_filter(name=self.filter_name, size=padded_size, device=self.device)

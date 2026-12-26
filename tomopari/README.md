@@ -109,6 +109,15 @@ If the rotation axis is not correctly aligned during acquisition, enable **Autom
 13. **Filter (FBP only)**  
     Choose the filter to apply when using FBP methods. 
 
+**Accuracy options** (all off by default; they change the output, so the Basic mode does not use them):
+
+- **Absorbance (-log)**  
+  Turns transmission projections into absorbance, `-log(I / flat)`, before reconstruction. Use it for bright-field data. Do not use it for fluorescence. It is unavailable while **Flat-field correction** is on, which already does this step.
+- **Keep object when shifting** (needs **Resize volume** and a manual or automatic axis alignment)  
+  The detector is widened by the shift instead of cropped, so an object far from the centre is not cut. The reconstruction keeps the size you set, so each pixel then covers a larger part of the object.
+
+The CPU methods reconstruct several slices at the same time, so **FBP CPU** is several times faster on a multi-core machine with the same result.
+
 14. **Full volume mode**  
     - Enabled → reconstruct the whole volume.  
 

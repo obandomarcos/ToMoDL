@@ -43,8 +43,11 @@ def test_median_filter_matches_skimage(device, size):
 @pytest.mark.parametrize("device", DEVICES)
 @pytest.mark.parametrize("circle", [True, False])
 @pytest.mark.parametrize("filter_name", ["ramp", None])
-def test_cached_radon_matches_qbi_radon(device, circle, filter_name):
+@pytest.mark.parametrize("cached", [True, False])  # False: the grids are too big to keep (large detectors)
+def test_cached_radon_matches_qbi_radon(device, circle, filter_name, cached, monkeypatch):
     from QBI_radon import Radon
+
+    monkeypatch.setattr("tomopari.processors.projector.MAX_GRID_BYTES", 2**30 if cached else 0)
 
     options = dict(thetas=np.linspace(0, 2 * np.pi, 7), circle=circle, filter_name=filter_name, device=device)
     image = torch.rand(2, 1, 48, 48, generator=torch.Generator().manual_seed(0)).to(device)
@@ -114,3 +117,43 @@ def test_twist_workers_do_not_run_the_main_script(tmp_path):
     subprocess.run([sys.executable, script, tmp_path / "runs.txt"], check=True, timeout=300)
 
     assert (tmp_path / "runs.txt").read_text() == "run\n"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+@pytest.mark.parametrize("mode", [0, 2])  # FBP and ToMoDL on the GPU
+def test_second_batch_does_not_depend_on_what_the_processor_kept(mode):
+    """The grids and weights are kept between batches; a fresh processor must agree."""
+    from tomopari._tests.phantom import ANGLES
+
+    def processor():
+        new = OPTProcessor()
+        new.rec_process, new.iterations, new.theta = mode, 2, ANGLES
+        return new
+
+    batches = [np.repeat(sinogram_of(seed), 2, axis=2) for seed in (0, 1)]
+    kept = processor()
+    first, second = (kept.reconstruct(batch) for batch in batches)
+
+    np.testing.assert_array_equal(first, processor().reconstruct(batches[0]))
+    np.testing.assert_array_equal(second, processor().reconstruct(batches[1]))
+    kept.release()
+    assert not kept._kept
+
+
+def sinogram_of(seed, size=128):
+    from tomopari._tests.phantom import sinogram
+
+    return sinogram(size) * (1 + 0.1 * seed)
+
+
+def test_cpu_fbp_of_a_batch_equals_one_slice_at_a_time():
+    angles = 20
+    processor = OPTProcessor()
+    processor.rec_process, processor.theta = 1, angles  # FBP CPU
+    batch = np.random.default_rng(0).random((64, angles, 5)).astype(np.float32)
+
+    together = processor.reconstruct(batch)
+    alone = np.concatenate([processor.reconstruct(batch[..., z : z + 1]) for z in range(5)], axis=2)
+
+    assert together.shape == (64, 64, 5)
+    np.testing.assert_array_equal(together, alone)

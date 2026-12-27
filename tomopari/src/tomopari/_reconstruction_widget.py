@@ -399,16 +399,7 @@ class ReconstructionWidget(QTabWidget):
         self.flat_correction_advanced = Settings(
             "Flat-field correction", dtype=bool, initial=False, layout=form, write_function=write
         )
-        self.keep_object_advanced = Settings(
-            "Keep object when shifting", dtype=bool, initial=False, layout=form, write_function=write
-        )
-        self.keep_object_advanced.sbox.setToolTip(
-            "Widen the detector by the shift instead of cutting off one side (needs Resize volume)"
-        )
-        self.absorbance_advanced = Settings(
-            "Absorbance (-log)", dtype=bool, initial=False, layout=form, write_function=write
-        )
-        self.absorbance_advanced.sbox.setToolTip(
+        self.flat_correction_advanced.sbox.setToolTip(
             "Bright-field data: reconstruct -log(intensity / flat field). Leave off for fluorescence"
         )
 
@@ -455,7 +446,6 @@ class ReconstructionWidget(QTabWidget):
             self.reshapebox_advanced.sbox.toggled,
             self.registerbox_advanced.sbox.toggled,
             self.manualalignbox_advanced.sbox.toggled,
-            self.flat_correction_advanced.sbox.toggled,
             self.radio_group_advanced.buttonToggled,
         ):
             signal.connect(self.update_enabled_advanced)
@@ -484,10 +474,6 @@ class ReconstructionWidget(QTabWidget):
             self.manualalignbox_advanced.val and not self.registerbox_advanced.val
         )
         self.slices_advanced.set_enabled(not self.fullvolume_advanced_mode.isChecked())
-        self.keep_object_advanced.set_enabled(
-            self.reshapebox_advanced.val and (self.registerbox_advanced.val or self.manualalignbox_advanced.val)
-        )
-        self.absorbance_advanced.set_enabled(not self.flat_correction_advanced.val)  # it takes the logarithm too
 
     def show_image(self, image_values, fullname, min_value=0, max_value=65535, **kwargs):
 
@@ -670,6 +656,14 @@ class ReconstructionWidget(QTabWidget):
                 )
                 self._found_shift = shift_value
 
+            # as in Advanced mode: widen the detector by the shift before it is resized
+            keep_object = self.registerbox_basic.val and self.compression_basic.text != "NO"
+            detector_axis = 1 if self.orderbox_basic.val == 0 else 0
+            field_size = original_size
+            if keep_object:
+                shift_original = shift_value * original_size / size_compression
+                field_size = original_size + 2 * int(np.ceil(abs(shift_original)))
+
             # -------------------------------------------------------------------------
             # Determine the slices to reconstruct
             # -------------------------------------------------------------------------
@@ -729,6 +723,8 @@ class ReconstructionWidget(QTabWidget):
                     np.float32,
                     copy=False,
                 )
+                if keep_object:
+                    source = pad_and_shift_detector(source, shift_original, detector_axis)
 
                 # ---------------------------------------------------------------------
                 # Resize only the current batch when necessary.
@@ -745,7 +741,7 @@ class ReconstructionWidget(QTabWidget):
                 # Reconstruction expects:
                 #     (detector_pixels, theta, batch)
                 source_t = source.transpose((1, 0, 2)) if self.orderbox_basic.val == 0 else source
-                if self.registerbox_basic.val:
+                if self.registerbox_basic.val and not keep_object:
                     source_t = shift_volume_one_axis_cv2(
                         source_t,
                         shift_value,
@@ -775,7 +771,7 @@ class ReconstructionWidget(QTabWidget):
             # Update image scale after compression
             # -------------------------------------------------------------------------
             if self.compression_basic.text in {"HIGH", "MEDIUM", "LOW"}:
-                resize_ratio = original_size / size_compression
+                resize_ratio = field_size / size_compression
 
                 if self.input_type == "3D":
                     self.scale_image_basic = [
@@ -892,12 +888,10 @@ class ReconstructionWidget(QTabWidget):
             elif self.manualalignbox_advanced.val:
                 shift_value = self.alignbox_advanced.val
 
-            # With "Keep object when shifting" the detector is widened before it is resized,
-            # so the shift is converted to pixels of the original detector.
-            keep_object = (
-                self.keep_object_advanced.val
-                and self.reshapebox_advanced.val
-                and (self.registerbox_advanced.val or self.manualalignbox_advanced.val)
+            # So that an off-centre object is not cut, the detector is widened by the shift
+            # before it is resized: the shift is converted to pixels of the original detector.
+            keep_object = self.reshapebox_advanced.val and (
+                self.registerbox_advanced.val or self.manualalignbox_advanced.val
             )
             detector_axis = 1 if self.orderbox_advanced.val == 0 else 0
             field_size = original_size
@@ -950,10 +944,6 @@ class ReconstructionWidget(QTabWidget):
                 batch_size = 1
 
             batch_size = min(batch_size, slice_stop - slice_start)
-            if self.flat_correction_advanced.val:
-                print("Using flat-field correction")
-                flat_field = self.flat_field_advanced
-                clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
             # -------------------------------------------------------------------------
             # Reconstruction
             # -------------------------------------------------------------------------
@@ -969,19 +959,9 @@ class ReconstructionWidget(QTabWidget):
                 # 2. Convert/correct the batch before resizing
                 # -------------------------------------------------------------
 
-                if self.flat_correction_advanced.val:
-                    source = np.array(source)  # a copy: the input layer stays untouched
-                    for image in range(source.shape[2]):
-                        image_clahe = np.copy(source[:, :, image])
-                        image_clahe = -np.log(image_clahe / flat_field)
-
-                        image_clahe = (image_clahe - np.min(image_clahe)) / (np.max(image_clahe) - np.min(image_clahe))
-                        image_clahe = clahe.apply((image_clahe * 65535).astype(np.uint16, copy=False))
-                        source[:, :, image] = image_clahe.astype(np.float32, copy=False)
-
                 source = source.astype(np.float32, copy=False)
 
-                if self.absorbance_advanced.val and not self.flat_correction_advanced.val:
+                if self.flat_correction_advanced.val:
                     source = to_absorbance(source, getattr(self, "flat_field_advanced", np.nan))
                 if keep_object:
                     source = pad_and_shift_detector(source, shift_original, detector_axis)

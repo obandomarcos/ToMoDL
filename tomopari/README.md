@@ -97,24 +97,19 @@ If the rotation axis is not correctly aligned during acquisition, enable **Autom
    - Negative values → shift left (toward lower pixel indices)
    - Positive values → shift right (toward higher pixel indices)
 
+   With **Resize volume** on (always in Basic mode, unless compression is **NO**), a manual or automatic shift widens the detector instead of cutting one side off, so an object far from the centre is kept whole. Each pixel of the reconstruction then covers a slightly larger part of the object.
+
 10. **Resize volume** and **Reconstruction size**  
     Set the reconstruction size in pixels (alternative to compression levels from Basic mode). **Smoothing level** sets the number of ToMoDL iterations.
 
 11. **Flat-field correction**  
-    Apply flat-field correction to projection data before reconstruction.
+    For bright-field (transmission) data: reconstructs the absorbance, `-log(I / flat)`, where `flat` is estimated from the corners of the first projection. Leave it off for fluorescence.
 
 12. **Clip to circle**  
     Constrain the reconstructed object inside a circular region.
 
 13. **Filter (FBP only)**  
     Choose the filter to apply when using FBP methods. 
-
-**Accuracy options** (all off by default; they change the output, so the Basic mode does not use them):
-
-- **Absorbance (-log)**  
-  Turns transmission projections into absorbance, `-log(I / flat)`, before reconstruction. Use it for bright-field data. Do not use it for fluorescence. It is unavailable while **Flat-field correction** is on, which already does this step.
-- **Keep object when shifting** (needs **Resize volume** and a manual or automatic axis alignment)  
-  The detector is widened by the shift instead of cropped, so an object far from the centre is not cut. The reconstruction keeps the size you set, so each pixel then covers a larger part of the object.
 
 The CPU methods reconstruct several slices at the same time, so **FBP CPU** is several times faster on a multi-core machine with the same result.
 

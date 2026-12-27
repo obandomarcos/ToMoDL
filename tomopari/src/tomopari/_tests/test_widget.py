@@ -169,12 +169,11 @@ def test_absorbance_is_zero_at_the_flat_field_and_grows_as_light_is_lost():
     np.testing.assert_allclose(absorbance, [0, np.log(2), np.log(10), 0], atol=1e-6)
 
 
-def test_keep_object_widens_the_field_of_view(widget, qapp):
+def test_shifting_the_axis_widens_the_field_of_view(widget, qapp):
     widget.reconbox_advanced.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
     add_input(widget, "advanced")
     widget.manualalignbox_advanced.sbox.setChecked(True)
     widget.alignbox_advanced.val = 16
-    widget.keep_object_advanced.sbox.setChecked(True)
 
     output = reconstruct(widget, qapp, "advanced")
 
@@ -183,12 +182,28 @@ def test_keep_object_widens_the_field_of_view(widget, qapp):
     assert widget.viewer.layers["advanced_input"].scale[1] == pytest.approx(160 / 128)
 
 
-def test_absorbance_option_reconstructs(widget, qapp):
+def test_flat_field_reconstructs_the_absorbance(widget, qapp):
     widget.reconbox_advanced.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
     layer = add_input(widget, "advanced", slices=40)  # the flat field needs rows
     layer.data = layer.data + 1.0
-    widget.absorbance_advanced.sbox.setChecked(True)
+    widget.flat_correction_advanced.sbox.setChecked(True)
 
     output = reconstruct(widget, qapp, "advanced")
 
     assert output.dtype == np.uint16 and output.max() > output.min()
+
+
+def test_basic_alignment_keeps_the_whole_object(widget, qapp):
+    layer = widget.viewer.add_image(moved_stack(360, 8), name="input")
+    widget.choose_layer_widget_basic.reset_choices()
+    widget.choose_layer_widget_basic.image.value = layer
+    widget.select_layer_basic()
+    widget.compression_basic.combo.setCurrentText("HIGH")
+    widget.reconbox_basic.combo.setCurrentIndex(Rec_modes.FBP_CPU.value)
+    widget.registerbox_basic.sbox.setChecked(True)
+
+    output = reconstruct(widget, qapp)
+
+    assert output.shape == (2, 128, 128)
+    # 128 detector pixels plus the shift of 8 on each side are shown in 128 pixels
+    assert widget.viewer.layers["basic_input"].scale[1] == pytest.approx(144 / 128, abs=0.02)

@@ -46,8 +46,8 @@ $ProgressPreference = 'SilentlyContinue'   # much faster Invoke-WebRequest
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 $NapariSpec    = 'napari[pyside6,optional]'
-# processors\projector.py builds on the internals of this version
-$RadonSpec     = 'qbi-radon==1.8.7'
+# 1.8.8 keeps its sampling grids between calls, which the speed relies on
+$RadonSpec     = 'qbi-radon==1.8.8'
 # the versions the reference outputs of the tests hold for
 $TorchSpec     = 'torch==2.12.0'
 $CvSpec        = 'opencv-python-headless==5.0.0.93'

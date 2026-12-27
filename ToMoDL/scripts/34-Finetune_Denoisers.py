@@ -36,7 +36,7 @@ def build(name, shift, absorb, rows, step):
     total = dense.shape[0]; angles = np.linspace(0, 2 * np.pi, total, endpoint=False)
     given = np.arange(0, total, step); unseen = np.setdiff1d(np.arange(total), given)
     target = E.ev.backproject(dense[unseen], angles[unseen])          # (N,N,Z)
-    radon = M.CachedRadon(np.linspace(0, 2 * np.pi, len(given), endpoint=False), circle=True, ratio_circle=1, filter_name=None, device=dev)
+    radon = M.radon_thrad(np.linspace(0, 2 * np.pi, len(given), endpoint=False), circle=True, ratio_circle=1, filter_name=None, device=dev)
     xs = []
     with torch.inference_mode():
         for z in range(0, dense.shape[2], 8):
@@ -53,9 +53,9 @@ def zs(x, m):   # z-score inside the circle
     var = (((x - mean) * m) ** 2).sum((1, 2, 3), keepdim=True) / m.sum()
     return (x - mean) / var.sqrt()
 
-class DiffRadon(M.CachedRadon):
-    forward = M.CachedRadon.forward.__wrapped__
-    filter_backprojection = M.CachedRadon.filter_backprojection.__wrapped__
+class DiffRadon(M.radon_thrad):
+    forward = M.radon_thrad.forward.__wrapped__
+    filter_backprojection = M.radon_thrad.filter_backprojection.__wrapped__
 
 def make_model(kind, n, shared=None, weights=None):
     d = {"use_torch_radon": True, "metric": "psnr", "K_iterations": 4, "number_projections": n, "acceleration_factor": 20, "lambda": 0.5,

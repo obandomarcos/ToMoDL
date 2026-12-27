@@ -12,7 +12,6 @@ from tomopari._tests.phantom import CASES, GPU_MODES, reconstruct
 from tomopari.processors import twist_batch
 from tomopari.processors.functions_utils import shift_volume_one_axis_cv2
 from tomopari.processors.OPTProcessor import Aclass, OPTProcessor, median_filter_disk
-from tomopari.processors.projector import CachedRadon
 
 REFERENCE = Path(__file__).with_name("reference.npz")
 DEVICES = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
@@ -38,25 +37,6 @@ def test_median_filter_matches_skimage(device, size):
     output = median_filter_disk(image.to(device)).cpu().numpy()
 
     np.testing.assert_array_equal(output, median(image.numpy(), disk(5)))
-
-
-@pytest.mark.parametrize("device", DEVICES)
-@pytest.mark.parametrize("circle", [True, False])
-@pytest.mark.parametrize("filter_name", ["ramp", None])
-@pytest.mark.parametrize("cached", [True, False])  # False: the grids are too big to keep (large detectors)
-def test_cached_radon_matches_qbi_radon(device, circle, filter_name, cached, monkeypatch):
-    from QBI_radon import Radon
-
-    monkeypatch.setattr("tomopari.processors.projector.MAX_GRID_BYTES", 2**30 if cached else 0)
-
-    options = dict(thetas=np.linspace(0, 2 * np.pi, 7), circle=circle, filter_name=filter_name, device=device)
-    image = torch.rand(2, 1, 48, 48, generator=torch.Generator().manual_seed(0)).to(device)
-    original, cached = Radon(**options), CachedRadon(**options)
-
-    for _ in range(2):  # the second call uses the stored grids
-        sinogram = original(image)
-        assert torch.equal(cached(image), sinogram)
-        assert torch.equal(cached.filter_backprojection(sinogram), original.filter_backprojection(sinogram))
 
 
 @pytest.mark.parametrize("half_rotation, last_angle", [(False, 2 * np.pi), (True, np.pi)])

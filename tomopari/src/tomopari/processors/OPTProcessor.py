@@ -49,7 +49,6 @@ from enum import Enum
 try:
     from QBI_radon import Radon as radon_thrad
     from QBI_radon import ramp_filter_torch
-    from .projector import CachedRadon
 
     use_torch_radon = True
     use_tomopy = False
@@ -281,7 +280,7 @@ class Aclass:
         self.angles = np.linspace(0, angle_range, self.number_projections, endpoint=True)
         self.iter_conjugate = kw_dictionary["iter_conjugate"]
         if self.use_torch_radon == True:
-            self.radon = CachedRadon(thetas=self.angles, circle=True, device=self.device, filter_name=None)
+            self.radon = radon_thrad(thetas=self.angles, circle=True, device=self.device, filter_name=None)
 
     def forward(self, img):
         """
@@ -841,7 +840,7 @@ class OPTProcessor:
                 torch.tensor([original_lam * (sinogram.shape[0] / 512)], requires_grad=False, device=dev)
             )
 
-        radon24 = CachedRadon(
+        radon24 = radon_thrad(
             self.angles_torch, circle=self.clip_to_circle, ratio_circle=1, filter_name=None, device=dev
         )
 
@@ -924,7 +923,7 @@ class OPTProcessor:
             key = ("fbp", self.theta, self.is_half_rotation, self.clip_to_circle, self.ratio_circle, filter_name)
             self.iradon_functor = self._keep(
                 key,
-                lambda: CachedRadon(
+                lambda: radon_thrad(
                     thetas=self.angles_torch,
                     circle=self.clip_to_circle,
                     ratio_circle=self.ratio_circle,

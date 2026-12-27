@@ -38,7 +38,7 @@ setup(
         # "pyqt5",
         "scikit-image",
         "scipy",
-        "qbi-radon",
+        "qbi-radon>=1.8.8",
         "opencv-python-headless",
         # "pyopengl==3.1.6"
     ],

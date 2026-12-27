@@ -24,209 +24,95 @@ https://napari.org/stable/plugins/index.html
 
 **tomopari** is a [napari](https://napari.org/) plugin that enables users to easily reconstruct tomography images directly from raw projection data. Simply load an ordered stack of projection files into the napari viewer, and the plugin takes care of reconstructing the corresponding tomographic volume.  
 
-## 🚀 Usage
+## 💻 Installation
 
-1. **Load ordered stack**  
-![plot](https://raw.githubusercontent.com/obandomarcos/ToMoDL/refs/heads/nhattm/tomopari/figures/stack_image.png)
-
-Go to **File → Open Files as Stack...** and load the angular projections for parallel beam optical tomography reconstruction.
-
-After loading, the stack of `θ`-angular projection images should have shape `(N_angles × H × W)`
-
-where:
-
-- `N_angles`: number of projection views (one image per rotation angle `θ`),
-- `H`: detector height (vertical pixel dimension),
-- `W`: detector width (horizontal pixel dimension).
-
-2. **Select image layer**  
-![plot](https://raw.githubusercontent.com/obandomarcos/ToMoDL/refs/heads/nhattm/tomopari/figures/select_layer.png)
-
-In the dropdown menu, click **Select image layer** and choose the loaded volume.
-
----
-
-### <span style="font-size:1.2em;"><strong>From here you can choose between two reconstruction modes: Basic and Advanced.</strong></span>
-
-### 🔹 Basic Mode
-![plot](https://raw.githubusercontent.com/obandomarcos/ToMoDL/refs/heads/nhattm/tomopari/figures/basic_mode.png)
-
-3. **Half-rotation**  
-- Click **Half rotation** if your projection data were acquired from 0° to 180°.  
-- Leave it unchecked if data were acquired from 0° to 360°.
-
-4. **Automatic axis alignment**  
-If the rotation axis is not correctly aligned during acquisition, enable **Automatic axis alignment**. This aligns the sinogram to the detector center using the [Vo-method], for 0–360° and 0–180° acquisitions (set **Half rotation** accordingly). The search covers ±20% of the detector width.
-
-5. **Compression**  
-   Compression affects the detector dimension differently depending on the acquisition mode:
-
-   - Vertical-axis mode → the `W` will be resized
-   - Horizontal-axis mode → the `H` will be resized
-
-   Available compression levels:
-   - **HIGH** → resize to 128  
-   - **MEDIUM** → resize to 256  
-   - **LOW** → resize to 512 (default)  
-   - **NO** → no compression  
-  
-
-
-6. **Reconstruction method**  
-   - **FBP CPU / FBP GPU** → from the [QBI_radon] library  
-   - **TOMODL CPU / TOMODL GPU** → proposed in our [ToMoDL-paper]. Tick **FAST mode** to use the faster U-Net version.  
-   - **TWIST CPU** → iterative reconstruction with total-variation regularization; several slices are processed in parallel.  
-
-7. **Smoothing level**  
-   Select smoothing strength (only applies to **TOMODL** methods). Can be more fine tuned in the **Advanced mode**.
-    - **LOW** → 2  
-    - **MEDIUM** → 4 (default)  
-    - **HIGH** → 6 
-
-8. **Rotation axis**  
-   Select how your data is organized with respect to the rotation axis:
-   - **Vertical** → rotation axis parallel to `H`
-   - **Horizontal** → rotation axis parallel to `W`
----
-
-### 🔹 Advanced Mode
-![plot](https://raw.githubusercontent.com/obandomarcos/ToMoDL/refs/heads/nhattm/tomopari/figures/advanced_mode.png)
-
-9. **Manual axis alignment**  
-   Shift the object along `W` in vertical mode, and along `H` in horizontal mode. 
-   - Negative values → shift left (toward lower pixel indices)
-   - Positive values → shift right (toward higher pixel indices)
-
-   With **Resize volume** on (always in Basic mode, unless compression is **NO**), a manual or automatic shift widens the detector instead of cutting one side off, so an object far from the centre is kept whole. Each pixel of the reconstruction then covers a slightly larger part of the object.
-
-10. **Resize volume** and **Reconstruction size**  
-    Set the reconstruction size in pixels (alternative to compression levels from Basic mode). **Smoothing level** sets the number of ToMoDL iterations.
-
-11. **Flat-field correction**  
-    For bright-field (transmission) data: reconstructs the absorbance, `-log(I / flat)`, where `flat` is estimated from the corners of the first projection. Leave it off for fluorescence.
-
-12. **Clip to circle**  
-    Constrain the reconstructed object inside a circular region.
-
-13. **Filter (FBP only)**  
-    Choose the filter to apply when using FBP methods. 
-
-The CPU methods reconstruct several slices at the same time, so **FBP CPU** is several times faster on a multi-core machine with the same result.
-
-14. **Full volume mode**  
-    - Enabled → reconstruct the whole volume.  
-
-16. **One Slice mode**  
-    - Enabled → reconstruct only a single slice at **Slice #** index. 
-
-17. **Slices mode**
-    - Enabled → reconstruct from index 0  up to the chosen slice index defined in **Slice #**.
-
-18. **Batch size**  
-    Number of slices processed simultaneously by **FBP GPU** and **TOMODL GPU**:  
-    - Higher values → faster reconstruction but greater GPU memory usage.  
-    - The other methods choose this themselves.  
-
-19. **Invert colors**  
-    Invert grayscale values in the reconstructed volume.
-
-20. **16-bit conversion**  
-   The reconstructed volume is always generated in **32-bit float** precision. Enable this option to convert the final volume to **16-bit**, which significantly improves 3D rendering performance in napari.
-   Leave it unchecked if you prefer to keep the full 32-bit float output.
----
-
-21. **Reconstruct!** 
-
-![plot](https://raw.githubusercontent.com/obandomarcos/ToMoDL/refs/heads/nhattm/tomopari/figures/reconstruct_button.png)
-
-   A new layer will appear on top of the projections stack with the reconstructed volume.
-
-## ⚡ One-click installation
+### One click (recommended)
 
 Download one file and run it. It installs Python, PyTorch (CUDA or CPU, chosen from your NVIDIA driver), napari and tomopari into its own folder, then opens napari with the plugin. Later runs start straight away.
 
 - **Windows 10/11:** [tomopari_launcher.bat](https://raw.githubusercontent.com/obandomarcos/ToMoDL/main/tomopari/tomopari_launcher.bat), then double-click it.
 - **Linux:** [tomopari_launcher.sh](https://raw.githubusercontent.com/obandomarcos/ToMoDL/main/tomopari/tomopari_launcher.sh), then run `bash tomopari_launcher.sh`.
 
-Run it with `--reinstall` to rebuild the environment. A GPU needs the NVIDIA driver, which the launcher does not install. Inside a copy of this repository the launcher installs that copy; otherwise it downloads the `main` branch into `tomopari` in your home folder.
+Run it with `--reinstall` to rebuild the environment, for example after updating the source. A GPU needs the NVIDIA driver, which the launcher does not install. Inside a copy of this repository the launcher installs that copy; otherwise it downloads the `main` branch into `tomopari` in your home folder.
 
-## 💻 Installation Guide (Command Line)
+### From source with uv
 
-Create and activate a dedicated Conda environment, then install napari and PyTorch:
-
-```bash
-conda create -y -n tomopari python=3.13
-conda activate tomopari
-pip install "napari[all]==0.7.1"
-conda install -y pytorch==2.5.0 pytorch-cuda=12.4 -c pytorch -c nvidia -c conda-forge --override-channels
-napari
-```
-
-
-## 💻 Installation Guide *(No Code — Highly Recommended)*
-
-### 🧩 **Step 1: Install Napari (Bundled App)**
-
-> 💡 *Skip this step if you already installed Napari via `pip`.*
-
-You can directly download the official Napari **bundled installer** for your operating system:
-
-* 🪟 **Windows (.exe):**
-  👉 [napari-0.7.1-Windows-x86_64.exe](https://github.com/napari/napari/releases/download/v0.7.1/napari-0.7.1-Windows-x86_64.exe)
-
-* 🐧 **Ubuntu (.sh):**
-  👉 [napari-0.7.1-Linux-x86_64.sh](https://github.com/napari/napari/releases/download/v0.7.1/napari-0.7.1-Linux-x86_64.sh)
-
-📘 **Official Guide:**
-Follow the Napari documentation for detailed installation steps:
-🔗 [Napari Installation Guide (Bundled App)](https://napari.org/0.7.1/tutorials/fundamentals/installation_bundle_conda.html)
-
----
-
-### ⚙️ **Step 2: Install PyTorch Inside Napari’s Bundled Environment**
-
-> 💡 *Skip this step if PyTorch is already installed in your Napari environment.*
-
-This step ensures **PyTorch** is properly installed within Napari’s internal Conda environment for full compatibility.
-
-#### 🪟 **Windows Users**
-
-1. Download the installer:
-   🔗 [install_torch2napari_windows.bat](https://github.com/obandomarcos/ToMoDL/releases/download/v0.2.15/install_torch2napari_windows.bat)
-2. Double-click the `.bat` file to run it.
-3. When prompted, enter the path to your Napari installation folder (or press **Enter** to use the default location).  
-*(It will automatically detect Napari’s environment and install PyTorch.)*
-
-#### 🐧 **Linux Users**
-
-1. Download the installer:
-   🔗 [install_torch2napari_linux.sh](https://github.com/obandomarcos/ToMoDL/releases/download/v0.2.15/install_torch2napari_linux.sh)
-2. Run it in your terminal:
-
-   ```bash
-   bash install_torch2napari_linux.sh
-   ```
-3. When prompted, enter the path to your Napari installation folder (or press **Enter** to use the default location).
-
----
-
-### 3️⃣ Install our plugin — **tomopari**
-
-Our plugin is available on the [napari-hub](https://napari-hub.org/plugins/tomopari.html).
----
-🔹 Option 1: Install directly from napari
-1. Open **napari**.  
-2. Go to **Plugins → Install/Uninstall Plugins**.  
-3. Search for **tomopari** and click **Install**.
----
-🔹 Option 2: Install via pip (from Napari Console)
-Open napari’s **Python Console** and type:
+Install [uv](https://docs.astral.sh/uv/getting-started/installation/), then:
 
 ```bash
-pip install tomopari
+git clone https://github.com/obandomarcos/ToMoDL.git
+cd ToMoDL/tomopari
+uv venv --python 3.13
+source .venv/bin/activate        # Windows: .venv\Scripts\activate
+uv pip install torch==2.12.0 --torch-backend=auto
+uv pip install "napari[pyside6,optional]" "dask[array]" -e .
+napari -w tomopari
 ```
 
-> After installation, **restart napari** to apply the changes. 😊
+`--torch-backend=auto` picks the CUDA or CPU build of PyTorch for your machine.
+
+tomopari is also on [PyPI](https://pypi.org/project/tomopari) and the [napari hub](https://napari-hub.org/plugins/tomopari); the released version can be older than this repository.
+
+## 🚀 Usage
+
+1. **Load the projections.** Go to **File → Open Files as Stack...** and open the projections of a parallel-beam scan, in angle order. The stack has the shape `(N_angles, H, W)`: one image of height `H` and width `W` per angle.
+
+2. **Open the plugin** from **Plugins → tomopari** (already open if you started with `napari -w tomopari`).
+
+3. **Select the input.** Pick the stack in the list and click **Select image layer**. The line below shows the name and size of the selection.
+
+Then use one of the two tabs. Settings that have no effect with the current choices are greyed out.
+
+### 🔹 Basic Mode
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Method** | **FBP GPU / FBP CPU**: filtered backprojection with [QBI_radon]. **TOMODL GPU / TOMODL CPU**: the deep unrolled network of the [ToMoDL-paper]. **TWIST CPU**: iterative reconstruction with total-variation regularization. | FBP GPU |
+| **FAST mode** | Shown for TOMODL: the faster U-Net version. | off |
+| **Compression** | Detector width of the reconstruction: **HIGH** 128 px, **MEDIUM** 256 px, **LOW** 512 px, **NO** full size. | LOW |
+| **Smoothing** | ToMoDL iterations: **LOW** 2, **MEDIUM** 4, **HIGH** 6. | MEDIUM |
+| **Rotation axis** | **Vertical**: the axis is parallel to `H`. **Horizontal**: parallel to `W`. | Vertical |
+| **Half rotation (0-180°)** | Tick for scans over 180°, leave unticked for 360°. | off |
+| **Automatic axis alignment** | Finds the rotation axis and centres it, see [below](#-axis-alignment). | off |
+
+### 🔹 Advanced Mode
+
+**Method**
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Method**, **FAST mode** | As in Basic Mode. | FBP GPU |
+| **Smoothing level** | Number of ToMoDL iterations. | 2 |
+| **FBP filter** | RAMP, SHEPPLOGAN, COSINE, HAMMING, HANN or NO filter. | RAMP |
+| **Resize volume**, **Reconstruction size** | Size of the reconstructed slices in pixels. Untick to keep the detector width. | on, 128 |
+| **Clip to circle** | Keep the reconstruction inside the inscribed circle. | on |
+
+**Geometry**
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Rotation axis**, **Half rotation**, **Automatic axis alignment** | As in Basic Mode. | |
+| **Manual axis alignment**, **Axis shift (px)** | Shifts the detector (along `W` when the axis is vertical, `H` when horizontal), in pixels of the reconstruction size. Negative values move toward lower pixel indices. After an automatic alignment the box shows the value found. | off, 0 |
+| **Flat-field correction** | For bright-field (transmission) data: reconstructs the absorbance, `-log(I / flat)`, with `flat` estimated from the corners of the first projection. Leave it off for fluorescence. | off |
+
+**Slices and output**
+
+| Setting | What it does | Default |
+|---|---|---|
+| **Full volume / One slice / Slices** | All slices, only slice **Slice #**, or slices 0 to **Slice #**. | Full volume |
+| **Batch size** | Slices processed together by **FBP GPU** and **TOMODL GPU**; lower it if the GPU runs out of memory. **TOMODL GPU** uses at most 8 slices up to 512 px, 4 up to 1024 px and 1 above. The other methods choose this themselves. | 32 |
+| **Invert colors** | Invert the grey values of the result. | off |
+| **16-bit conversion** | Convert the 32-bit result to 16-bit, which renders much faster in 3D. | on |
+
+### 🎯 Axis alignment
+
+**Automatic axis alignment** uses the Fourier method of [Vo-method], for scans over 180° or 360° (set **Half rotation** accordingly). It searches up to ±20% of the detector width.
+
+When the axis is shifted, automatically or by hand, and the volume is resized (always in Basic Mode, unless compression is **NO**), the detector is widened instead of cut on one side, so an object far from the centre is kept whole. Each pixel of the reconstruction then covers a slightly larger part of the object.
+
+### ▶️ Reconstruct
+
+The settings are locked while the reconstruction runs. The result is added as a new layer, `basic_<name>` or `advanced_<name>`, and the line under the progress bar shows the run time, or the error.
 
 ## 🤝 Contributing
 
@@ -236,7 +122,7 @@ the coverage at least stays the same before you submit a pull request.
 To run only the tests, from the `tomopari` folder:
 
 ```bash
-pip install pytest
+uv pip install pytest
 pytest src/tomopari/_tests
 ```
 

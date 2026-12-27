@@ -33,8 +33,8 @@
 set -euo pipefail
 
 NAPARI_SPEC="napari[pyside6,optional]"
-# processors/projector.py builds on the internals of this version
-RADON_SPEC="qbi-radon==1.8.7"
+# 1.8.8 keeps its sampling grids between calls, which the speed relies on
+RADON_SPEC="qbi-radon==1.8.8"
 # the versions the reference outputs of the tests hold for
 TORCH_SPEC="torch==2.12.0"
 CV_SPEC="opencv-python-headless==5.0.0.93"
